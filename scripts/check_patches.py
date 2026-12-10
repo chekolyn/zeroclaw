@@ -202,6 +202,16 @@ PROBE_REGISTRY: dict = {
         "pattern": r"mcp_grant_denial_reason|denied > mcp_servers > allowed > caller_allowed",
         "min_count": 6,
     },
+    # The refusal of a reload whose config the daemon would not serve
+    # (GATEWAY-RELOAD-REFUSAL): the handler judges the config on disk by the
+    # daemon's own rule before it answers and before anything is torn down.
+    # The probe pins the call in the handler: a rebase that drops it silently
+    # brings back a daemon that ends its process on such a config.
+    "reload-refusal": {
+        "glob": "crates/zeroclaw-gateway/src/lib.rs",
+        "pattern": r"Config::check_for_reload_in",
+        "min_count": 1,
+    },
 }
 
 # The mechanism's own surfaces — a commit touching ONLY these files is exempt
