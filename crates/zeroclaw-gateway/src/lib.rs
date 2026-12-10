@@ -5847,6 +5847,62 @@ async fn handle_admin_reload(
         ));
     };
 
+    // A reload ends the generation that serves, and only then does the
+    // daemon read the config from disk. A config it refuses to serve ends
+    // its process there: the gateway stays down until the config is
+    // repaired. So the config is judged here first, while the request is
+    // answered, by the rule the daemon applies when it loads it. A config
+    // it would refuse is answered with a refusal: nothing is torn down,
+    // nothing is loaded, and the config in place is served on.
+    //
+    // The install is the one the config in place was loaded from, as the
+    // handlers of the config API take it. The flag of the daemon
+    // `--allow-degraded-security` does not reach the gateway: a reload
+    // brings in no config whose security-critical sections the daemon put
+    // back at their defaults. The daemon has to be started again for that,
+    // as its own message says when it refuses at its start.
+    //
+    // The refusal names the sections, or a mark for a step that failed,
+    // and never a value of the config: the error of a step can hold one.
+    let install_dir = state
+        .config
+        .read()
+        .config_path
+        .parent()
+        .map(std::path::Path::to_path_buf);
+    let Some(install_dir) = install_dir else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "The config in place names no install directory, so the config on \
+                          disk cannot be read before the reload."
+            })),
+        ));
+    };
+    if let Err(refusal) =
+        zeroclaw_config::schema::Config::check_for_reload_in(&install_dir, false).await
+    {
+        let refused = refusal.names();
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(serde_json::json!({ "refused": refused })),
+            "admin reload refused: the config on disk is one the daemon would not serve; \
+             nothing was reloaded and the config in place is served on"
+        );
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "success": false,
+                "error": "Reload refused: the config on disk is one the daemon would not \
+                          serve. The config in place is served on. Repair what \
+                          refused_sections names and reload again.",
+                "refused_sections": refused,
+            })),
+        ));
+    }
+
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -14923,6 +14979,133 @@ data: [DONE]\n\n";
         .unwrap()
         .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Wire an `AppState` whose reload channel can be read by the test, so a
+    /// test can tell whether a request signalled the daemon.
+    fn admin_reload_state_with_channels(
+        tmp: &tempfile::TempDir,
+    ) -> (
+        AppState,
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut state = admin_reload_state(tmp, false, true, &[]);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
+        // The listener closes on the channel of the state: that one is made
+        // the channel the test reads.
+        state.shutdown_tx = shutdown_tx.clone();
+        state.reload_tx = Some(zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
+            shutdown_tx,
+            reload_tx,
+        ));
+        (state, shutdown_rx, reload_rx)
+    }
+
+    /// Write a config into the install the state's config names, so the
+    /// handler reads it as the daemon's reload would.
+    fn write_install_config(tmp: &tempfile::TempDir, body: &str) {
+        std::fs::write(tmp.path().join("config.toml"), body).unwrap();
+    }
+
+    /// The marker a refusal must never carry: it stands in the value of the
+    /// malformed section, and the refusal names the section only.
+    const RELOAD_REFUSAL_VALUE_MARKER: &str = "must-not-leak-7f3a9c";
+
+    /// `[security] audit` must be a table: a scalar there puts the section back
+    /// at its defaults, and the daemon refuses to serve on a security section
+    /// it did not read as written.
+    fn refused_security_config() -> String {
+        format!("schema_version = 4\n\n[security]\naudit = \"{RELOAD_REFUSAL_VALUE_MARKER}\"\n")
+    }
+
+    /// A malformed section the daemon serves: `[memory]` is not one of the
+    /// sections it refuses on, so it runs with that section at its defaults.
+    const SERVED_CONFIG_MALFORMED_MEMORY: &str =
+        "schema_version = 4\n\n[memory]\nrecall_soft_timeout_ms = \"not-a-number\"\n";
+
+    #[tokio::test]
+    async fn admin_reload_refuses_a_config_the_daemon_would_not_serve() {
+        // A reload tears down what serves, and the daemon reads the config on
+        // disk only after that: a config it refuses then ends its process. So
+        // the request itself is answered with a refusal, before anything is
+        // torn down; nothing is signalled; the refusal names the section and
+        // carries no value of the config.
+        let tmp = tempfile::tempdir().unwrap();
+        write_install_config(&tmp, &refused_security_config());
+        let (state, shutdown_rx, reload_rx) = admin_reload_state_with_channels(&tmp);
+        let err = handle_admin_reload(State(state), ConnectInfo(loopback_peer()), HeaderMap::new())
+            .await
+            .err()
+            .expect("a config the daemon would refuse must not be answered with 200");
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        let Json(body) = err.1;
+        assert_eq!(
+            body["refused_sections"],
+            serde_json::json!(["security"]),
+            "the refusal names the section the daemon refused"
+        );
+        let text = body.to_string();
+        assert!(
+            !text.contains(RELOAD_REFUSAL_VALUE_MARKER),
+            "the refusal carries a value of the config: {text}"
+        );
+        // Nothing is signalled within the window in which a request that is
+        // taken closes the listener and asks the daemon to reload. The
+        // channels close when the state that holds them is dropped at the end
+        // of the handler, which ends each wait at once: nothing can be sent
+        // on a closed channel.
+        let window = std::time::Duration::from_secs(3);
+        let (what, mut listener) = ("the listener", shutdown_rx);
+        assert!(
+            !matches!(
+                tokio::time::timeout(window, listener.changed()).await,
+                Ok(Ok(()))
+            ),
+            "a refused reload signalled {what}"
+        );
+        assert!(!*listener.borrow(), "a refused reload closed the listener");
+        let (what, mut daemon) = ("the daemon", reload_rx);
+        assert!(
+            !matches!(
+                tokio::time::timeout(window, daemon.changed()).await,
+                Ok(Ok(()))
+            ),
+            "a refused reload signalled {what}"
+        );
+        assert!(
+            !*daemon.borrow(),
+            "a refused reload asked the daemon to load the config"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_reload_of_a_config_the_daemon_serves_is_taken() {
+        // The control of the refusal test: with a config the daemon serves
+        // (one malformed section it runs at its defaults), the request is
+        // taken and the reload is signalled after the usual delay. So a
+        // refusal in the other test comes from the config and not from the
+        // channels of the test.
+        let tmp = tempfile::tempdir().unwrap();
+        write_install_config(&tmp, SERVED_CONFIG_MALFORMED_MEMORY);
+        let (state, mut shutdown_rx, mut reload_rx) = admin_reload_state_with_channels(&tmp);
+        let resp =
+            handle_admin_reload(State(state), ConnectInfo(loopback_peer()), HeaderMap::new())
+                .await
+                .unwrap()
+                .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(3), shutdown_rx.changed())
+            .await
+            .expect("the listener closes after a taken request")
+            .expect("the channel of the shutdown lives until it is signalled");
+        assert!(*shutdown_rx.borrow());
+        tokio::time::timeout(std::time::Duration::from_secs(3), reload_rx.changed())
+            .await
+            .expect("the daemon is asked to reload after a taken request")
+            .expect("the channel of the reload lives until it is signalled");
+        assert!(*reload_rx.borrow());
     }
 
     #[test]

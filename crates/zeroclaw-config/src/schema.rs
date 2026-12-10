@@ -23359,6 +23359,74 @@ pub mod test_post_replace_pause_gate {
     }
 }
 
+/// What makes the daemon refuse to serve the config an install holds,
+/// judged as its reload judges it. A refusal names the step that failed or
+/// the sections it refuses on, and never a value of the config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadRefusal {
+    /// A directory of the install cannot be made.
+    Install,
+    /// The config file cannot be read.
+    Unreadable,
+    /// A field marked as a secret does not decrypt with the key of the install.
+    Secret,
+    /// A variable `ZEROCLAW_*` names a path the config does not have.
+    EnvOverride,
+    /// Sections that are malformed and were put back at their defaults, and
+    /// on which the daemon refuses to serve: the security-critical ones.
+    /// `<entire-config>` stands for a file that is not TOML at all.
+    DegradedSecurity(Vec<String>),
+}
+
+impl ReloadRefusal {
+    /// What the refusal names: the sections, or a mark in the same form for
+    /// a step. Safe to print: never a value of the config.
+    pub fn names(&self) -> Vec<String> {
+        match self {
+            Self::Install => vec!["<install>".to_string()],
+            Self::Unreadable => vec!["<config-file>".to_string()],
+            Self::Secret => vec!["<secret>".to_string()],
+            Self::EnvOverride => vec!["<env-override>".to_string()],
+            Self::DegradedSecurity(sections) => sections.clone(),
+        }
+    }
+}
+
+/// A step of reading the config file of an install that can fail. The error
+/// of the step is kept apart from the others, so that a caller can name the
+/// step without printing the error, which can hold a value of the config.
+#[derive(Debug)]
+enum LoadStep {
+    /// A field marked as a secret does not decrypt with the key of the install.
+    Secret(anyhow::Error),
+    /// A variable `ZEROCLAW_*` names a path the config does not have.
+    Override(anyhow::Error),
+}
+
+/// Make the two directories of the install at `zeroclaw_dir` that a load
+/// needs: its data directory and its shared workspace. Each is left as it
+/// stands when it exists.
+async fn ensure_install_dirs(zeroclaw_dir: &Path) -> Result<()> {
+    let data_dir = install_data_dir(zeroclaw_dir);
+    create_owner_only_dir(&data_dir).with_context(|| {
+        format!(
+            "Failed to create data directory: {}",
+            data_dir.display().to_string()
+        )
+    })?;
+    let shared_dir = zeroclaw_dir.join("shared");
+    fs::create_dir_all(&shared_dir).await.with_context(|| {
+        format!(
+            "Failed to create shared workspace directory: {}",
+            shared_dir.display()
+        )
+    })?;
+    fs::create_dir_all(zeroclaw_dir)
+        .await
+        .with_context(|| config_dir_creation_error(zeroclaw_dir))?;
+    Ok(())
+}
+
 impl Config {
     /// Compare unmasked semantic properties, independently of dirty-path bookkeeping.
     /// Serialized values are temporary; only opaque path components are returned.
@@ -23842,6 +23910,285 @@ impl Config {
         self.env_overridden_paths.contains(path)
     }
 
+    /// Read the config file of an install as a load of the daemon reads it:
+    /// `contents` are the bytes of the file at `config_path`, in the install
+    /// at `zeroclaw_dir`, whose data directory is `workspace_dir`. Every
+    /// step that can make a load fail stands here, so that a reload and a
+    /// check of what a reload would find read the config the same way.
+    ///
+    /// Nothing here acts on the process: the config is not announced as
+    /// loaded and the proxy setting of the process is not replaced. That is
+    /// left to the caller ([`Self::load_or_init`] does it after a load).
+    async fn hydrate_config_file(
+        zeroclaw_dir: &Path,
+        config_path: PathBuf,
+        workspace_dir: PathBuf,
+        contents: String,
+    ) -> std::result::Result<Self, LoadStep> {
+        // Deserialize the config with the standard TOML parser.
+        //
+        // Previously this used `serde_ignored::deserialize` for both
+        // deserialization and unknown-key detection. However,
+        // `serde_ignored` silently drops field values inside nested
+        // structs that carry `#[serde(default)]` (e.g. the entire
+        // `[autonomy]` table), causing user-supplied values to be
+        // replaced by defaults.
+        //
+        // We now deserialize with `toml::from_str` (which is correct)
+        // and run `serde_ignored` separately just for diagnostics.
+        //
+        // `migrate_to_current` parses the TOML, detects the schema
+        // version, runs the typed V1→V2→V3 chain via `V1Config::migrate`
+        // / `V2Config::migrate`, and deserializes the result into the
+        // current `Config` shape.
+        //
+        // Detect the on-disk version up-front so we can emit one WARN
+        // line when the daemon auto-migrates an older config in memory:
+        // the disk file is left untouched and the user is advised to lock
+        // the migration in with `zeroclaw config migrate`.
+        let stale_version = toml::from_str::<toml::Value>(&contents)
+            .ok()
+            .as_ref()
+            .and_then(|v| crate::migration::detect_version(v).ok())
+            .filter(|n| *n != crate::migration::CURRENT_SCHEMA_VERSION);
+        // Daemon load must never hard-fail on a malformed config — the
+        // operator needs the process up to repair it. The resilient path
+        // degrades (dropping invalid blocks to defaults); security-critical
+        // drops are recorded on `degraded_security` for exposure gating.
+        // Strict validation lives in `zeroclaw config migrate`.
+        let salvage = crate::migration::migrate_to_current_salvaged(&contents);
+        let mut config: Config = salvage.config;
+        config.degraded_security = salvage.dropped_security;
+        config.degraded_sections = salvage.dropped;
+        config.migration_notices = salvage.notices;
+        if let Some(from_version) = stale_version {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                &format!(
+                    "Config at {} is schema_version {from_version}; auto-migrated to {} in memory. \
+                 Run `zeroclaw config migrate` to commit the migration to disk. \
+                 V0.8.0 also replaced the env-var override grammar; see \
+                 https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/reference/env-vars.md \
+                 for the migration recipes.",
+                    config_path.display().to_string(),
+                    crate::migration::CURRENT_SCHEMA_VERSION
+                )
+            );
+        }
+
+        // Ensure the built-in default auto_approve entries are always
+        // present on a `risk_profiles.default` entry that already
+        // exists (typically post-V1/V2→V3 migration). When a user
+        // specifies `auto_approve` in their TOML (e.g. to add a
+        // custom tool), serde replaces the default list instead of
+        // merging — this re-adds the framework defaults so safe
+        // tools like `weather` and `calculator` keep their
+        // auto-approve status.
+        //
+        // Users who want to require approval for a default tool can
+        // add it to `always_ask`, which takes precedence over
+        // `auto_approve` in the approval decision (see approval/mod.rs).
+        //
+        // Skipped when the loaded config has no `risk_profiles.default`
+        // entry: we will not synthesize a `default` alias here.
+        // `default` is a migration artifact (V1/V2→V3
+        // single-instance bridge); a config that arrives without it
+        // is a legitimate multi-aliased shape and must not have one
+        // injected at load time.
+        if let Some(default_profile) = config.risk_profiles.get_mut("default") {
+            default_profile.ensure_default_auto_approve();
+        }
+
+        // Detect unknown top-level config keys by comparing the raw
+        // TOML table keys against what Config actually deserializes.
+        // This replaces the previous serde_ignored-based approach which
+        // had false-positive issues with #[serde(default)] nested structs.
+        for key in Self::unknown_keys(&contents) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"key": key})),
+                "Unknown config key ignored: \"\". Check config.toml for typos or deprecated options."
+            );
+        }
+        // Unknown provider families are dropped by serde, so an alias
+        // created under a typo'd or unsupported family silently vanishes
+        // on reload while agents.*.model_provider still references it.
+        for entry in Self::unknown_provider_families(&contents) {
+            let (kind, family) = entry.split_once('.').unwrap_or(("models", entry.as_str()));
+            let reference = if kind == "models" {
+                "any agents.*.model_provider referencing them will fail to resolve; \
+                 run `zeroclaw providers` for valid family names"
+            } else {
+                "references to its aliases will fail to resolve"
+            };
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"kind": kind, "family": family})),
+                &format!(
+                    "[providers.{kind}.{family}] section dropped: not a known {kind} \
+                    provider family. Its aliases will not load and {reference}."
+                )
+            );
+        }
+        // Extra child tables under a known model-provider alias are also
+        // erased by serde. If the child carries provider-shaped fields,
+        // call out the likely mistaken nesting instead of letting the
+        // parent alias look like an ordinary unfinished provider.
+        for entry in Self::extra_nested_model_provider_tables(&contents) {
+            let family = entry.family.as_str();
+            let alias = entry.alias.as_str();
+            let nested = entry.nested.as_str();
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "family": family,
+                        "alias": alias,
+                        "nested": nested,
+                    })),
+                &format!(
+                    "[providers.models.{}.{}.{}] section ignored: \
+                     model-provider fields must live directly under \
+                     [providers.models.{}.{}]. Move the nested keys up one level.",
+                    family, alias, nested, family, alias
+                )
+            );
+        }
+        // Set computed paths that are skipped during serialization
+        config.config_path = config_path.clone();
+        config.data_dir = workspace_dir;
+        config.loaded_from = Some(config_path.clone());
+
+        // Ensure each configured skill-bundle's resolved directory
+        // exists on disk so the bundle has somewhere for skills to
+        // land immediately. Idempotent.
+        let install_root = config.install_root_dir();
+        for alias in config.skill_bundles.keys().cloned().collect::<Vec<_>>() {
+            if let Ok(dir) =
+                crate::skill_bundles::resolve_directory(&config, &install_root, &alias)
+                && let Err(e) = std::fs::create_dir_all(&dir)
+            {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    &format!(
+                        "skill-bundle '{alias}' directory creation failed at {}: {e}",
+                        dir.display().to_string()
+                    )
+                );
+            }
+        }
+
+        let store = crate::secrets::SecretStore::new(zeroclaw_dir, config.secrets.encrypt);
+        config.onepassword_reference_snapshots =
+            collect_onepassword_reference_snapshots(&config);
+        // Decrypt all #[secret]-annotated fields via Configurable derive
+        let decrypted = tokio::task::spawn_blocking(move || {
+            config.decrypt_secrets(&store)?;
+            Ok::<_, anyhow::Error>(config)
+        })
+        .await;
+        config = match decrypted {
+            Ok(Ok(config)) => config,
+            Ok(Err(error)) => return Err(LoadStep::Secret(error)),
+            Err(error) => {
+                return Err(LoadStep::Secret(
+                    anyhow::Error::from(error).context("Config secret decryption task failed"),
+                ));
+            }
+        };
+
+        // Apply ZEROCLAW_<lowercase_path> env-var overrides. Hard-errors
+        // on any unresolvable path — no silent ignores. Tracks overridden
+        // paths and per-path pre-override snapshots so save() can mask
+        // env-injected values back to the original on-disk state.
+        let applied =
+            crate::env_overrides::apply_env_overrides(&mut config).map_err(LoadStep::Override)?;
+        config.env_overridden_paths = applied.paths;
+        config.pre_override_snapshots = applied.snapshots;
+
+        // Validation must NOT prevent the daemon from booting. If
+        // it did, a single broken agent reference would lock the
+        // operator out of `/config` — the only place they can fix
+        // it. Demote to a startup warning; the gateway and dashboard
+        // still come up so the user can navigate to the bad section
+        // and repair it.
+        if let Err(e) = config.validate() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
+                "[system] config has validation errors — booting anyway so you \
+                 can fix them via /config or `zeroclaw config set`"
+            );
+        }
+        // Publish the effective post-decryption, post-env-override proxy
+        // configuration before any runtime client or tool is constructed.
+        // Interactive proxy_config updates use the same live state.
+        Ok(config)
+    }
+
+    /// Read the config file of the install at `zeroclaw_dir` as a reload of
+    /// the daemon reads it, and tell whether the daemon would then serve.
+    /// The config file is not changed, and this process is not told that a
+    /// config was loaded: the proxy setting of the process is not replaced
+    /// and no line of log says so.
+    ///
+    /// The rule is the daemon's own. A reload refuses to serve when the
+    /// config could not be read or hydrated (a secret that does not decrypt,
+    /// a variable `ZEROCLAW_*` that names no path), and when the load put
+    /// security-critical sections back at their defaults, unless
+    /// `allow_degraded_security` is set. A section that is not
+    /// security-critical and is malformed does not stop the reload: the
+    /// daemon serves the config with that section at its defaults.
+    ///
+    /// When no config file stands, the answer is that the daemon serves: a
+    /// reload then makes a fresh config there, as the start of an install
+    /// does, and this function makes none. What a load makes in an install
+    /// besides the config file, this makes too: the directories a load
+    /// makes, the directories of the bundles of skills the config names, and
+    /// the key of the install where a load makes one. On an install whose
+    /// daemon runs, they stand.
+    pub async fn check_for_reload_in(
+        zeroclaw_dir: &Path,
+        allow_degraded_security: bool,
+    ) -> std::result::Result<(), ReloadRefusal> {
+        ensure_install_dirs(zeroclaw_dir)
+            .await
+            .map_err(|_| ReloadRefusal::Install)?;
+        let config_path = zeroclaw_dir.join("config.toml");
+        if !config_path.exists() {
+            return Ok(());
+        }
+        let contents = fs::read_to_string(&config_path)
+            .await
+            .map_err(|_| ReloadRefusal::Unreadable)?;
+        let config = Self::hydrate_config_file(
+            zeroclaw_dir,
+            config_path,
+            install_data_dir(zeroclaw_dir),
+            contents,
+        )
+        .await
+        .map_err(|step| match step {
+            LoadStep::Secret(_) => ReloadRefusal::Secret,
+            LoadStep::Override(_) => ReloadRefusal::EnvOverride,
+        })?;
+        if !config.degraded_security.is_empty() && !allow_degraded_security {
+            return Err(ReloadRefusal::DegradedSecurity(config.degraded_security));
+        }
+        Ok(())
+    }
+
     pub async fn load_or_init() -> Result<Self> {
         let (default_zeroclaw_dir, default_workspace_dir) = default_config_and_data_dirs()?;
 
@@ -23923,32 +24270,15 @@ impl Config {
         // cost records) and hygiene/state files. Per-agent identity
         // and markdown (MEMORY.md, IDENTITY.md, SOUL.md) lives at
         // `Config::agent_workspace_dir(alias)` instead.
-        let data_dir = install_data_dir(&zeroclaw_dir);
-        create_owner_only_dir(&data_dir).with_context(|| {
-            format!(
-                "Failed to create data directory: {}",
-                data_dir.display().to_string()
-            )
-        })?;
+        let workspace_dir = install_data_dir(&zeroclaw_dir);
         // Legacy alias retained for clarity in the struct initializer
         // and existing field assignments below.
-        let workspace_dir = data_dir;
 
         // `<install>/shared/` — root workspace shared across every agent
         // on the host. Holds skills, skill bundles, and other content
         // not scoped to a single agent. Per-agent state still lives at
         // `<install>/agents/<alias>/workspace/`.
-        let shared_dir = zeroclaw_dir.join("shared");
-        fs::create_dir_all(&shared_dir).await.with_context(|| {
-            format!(
-                "Failed to create shared workspace directory: {}",
-                shared_dir.display()
-            )
-        })?;
-
-        fs::create_dir_all(&zeroclaw_dir)
-            .await
-            .with_context(|| config_dir_creation_error(&zeroclaw_dir))?;
+        ensure_install_dirs(&zeroclaw_dir).await?;
 
         if config_path.exists() {
             // Warn if config file is world-readable (may contain API keys)
@@ -23977,206 +24307,17 @@ impl Config {
                 .await
                 .context("Failed to read config file")?;
 
-            // Deserialize the config with the standard TOML parser.
-            //
-            // Previously this used `serde_ignored::deserialize` for both
-            // deserialization and unknown-key detection. However,
-            // `serde_ignored` silently drops field values inside nested
-            // structs that carry `#[serde(default)]` (e.g. the entire
-            // `[autonomy]` table), causing user-supplied values to be
-            // replaced by defaults.
-            //
-            // We now deserialize with `toml::from_str` (which is correct)
-            // and run `serde_ignored` separately just for diagnostics.
-            //
-            // `migrate_to_current` parses the TOML, detects the schema
-            // version, runs the typed V1→V2→V3 chain via `V1Config::migrate`
-            // / `V2Config::migrate`, and deserializes the result into the
-            // current `Config` shape.
-            //
-            // Detect the on-disk version up-front so we can emit one WARN
-            // line when the daemon auto-migrates an older config in memory:
-            // the disk file is left untouched and the user is advised to lock
-            // the migration in with `zeroclaw config migrate`.
-            let stale_version = toml::from_str::<toml::Value>(&contents)
-                .ok()
-                .as_ref()
-                .and_then(|v| crate::migration::detect_version(v).ok())
-                .filter(|n| *n != crate::migration::CURRENT_SCHEMA_VERSION);
-            // Daemon load must never hard-fail on a malformed config — the
-            // operator needs the process up to repair it. The resilient path
-            // degrades (dropping invalid blocks to defaults); security-critical
-            // drops are recorded on `degraded_security` for exposure gating.
-            // Strict validation lives in `zeroclaw config migrate`.
-            let salvage = crate::migration::migrate_to_current_salvaged(&contents);
-            let mut config: Config = salvage.config;
-            config.degraded_security = salvage.dropped_security;
-            config.degraded_sections = salvage.dropped;
-            config.migration_notices = salvage.notices;
-            if let Some(from_version) = stale_version {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                    &format!(
-                        "Config at {} is schema_version {from_version}; auto-migrated to {} in memory. \
-                     Run `zeroclaw config migrate` to commit the migration to disk. \
-                     V0.8.0 also replaced the env-var override grammar; see \
-                     https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/reference/env-vars.md \
-                     for the migration recipes.",
-                        config_path.display().to_string(),
-                        crate::migration::CURRENT_SCHEMA_VERSION
-                    )
-                );
-            }
-
-            // Ensure the built-in default auto_approve entries are always
-            // present on a `risk_profiles.default` entry that already
-            // exists (typically post-V1/V2→V3 migration). When a user
-            // specifies `auto_approve` in their TOML (e.g. to add a
-            // custom tool), serde replaces the default list instead of
-            // merging — this re-adds the framework defaults so safe
-            // tools like `weather` and `calculator` keep their
-            // auto-approve status.
-            //
-            // Users who want to require approval for a default tool can
-            // add it to `always_ask`, which takes precedence over
-            // `auto_approve` in the approval decision (see approval/mod.rs).
-            //
-            // Skipped when the loaded config has no `risk_profiles.default`
-            // entry: we will not synthesize a `default` alias here.
-            // `default` is a migration artifact (V1/V2→V3
-            // single-instance bridge); a config that arrives without it
-            // is a legitimate multi-aliased shape and must not have one
-            // injected at load time.
-            if let Some(default_profile) = config.risk_profiles.get_mut("default") {
-                default_profile.ensure_default_auto_approve();
-            }
-
-            // Detect unknown top-level config keys by comparing the raw
-            // TOML table keys against what Config actually deserializes.
-            // This replaces the previous serde_ignored-based approach which
-            // had false-positive issues with #[serde(default)] nested structs.
-            for key in Self::unknown_keys(&contents) {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"key": key})),
-                    "Unknown config key ignored: \"\". Check config.toml for typos or deprecated options."
-                );
-            }
-            // Unknown provider families are dropped by serde, so an alias
-            // created under a typo'd or unsupported family silently vanishes
-            // on reload while agents.*.model_provider still references it.
-            for entry in Self::unknown_provider_families(&contents) {
-                let (kind, family) = entry.split_once('.').unwrap_or(("models", entry.as_str()));
-                let reference = if kind == "models" {
-                    "any agents.*.model_provider referencing them will fail to resolve; \
-                     run `zeroclaw providers` for valid family names"
-                } else {
-                    "references to its aliases will fail to resolve"
-                };
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"kind": kind, "family": family})),
-                    &format!(
-                        "[providers.{kind}.{family}] section dropped: not a known {kind} \
-                        provider family. Its aliases will not load and {reference}."
-                    )
-                );
-            }
-            // Extra child tables under a known model-provider alias are also
-            // erased by serde. If the child carries provider-shaped fields,
-            // call out the likely mistaken nesting instead of letting the
-            // parent alias look like an ordinary unfinished provider.
-            for entry in Self::extra_nested_model_provider_tables(&contents) {
-                let family = entry.family.as_str();
-                let alias = entry.alias.as_str();
-                let nested = entry.nested.as_str();
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({
-                            "family": family,
-                            "alias": alias,
-                            "nested": nested,
-                        })),
-                    &format!(
-                        "[providers.models.{}.{}.{}] section ignored: \
-                         model-provider fields must live directly under \
-                         [providers.models.{}.{}]. Move the nested keys up one level.",
-                        family, alias, nested, family, alias
-                    )
-                );
-            }
-            // Set computed paths that are skipped during serialization
-            config.config_path = config_path.clone();
-            config.data_dir = workspace_dir;
-            config.loaded_from = Some(config_path.clone());
-
-            // Ensure each configured skill-bundle's resolved directory
-            // exists on disk so the bundle has somewhere for skills to
-            // land immediately. Idempotent.
-            let install_root = config.install_root_dir();
-            for alias in config.skill_bundles.keys().cloned().collect::<Vec<_>>() {
-                if let Ok(dir) =
-                    crate::skill_bundles::resolve_directory(&config, &install_root, &alias)
-                    && let Err(e) = std::fs::create_dir_all(&dir)
-                {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                        &format!(
-                            "skill-bundle '{alias}' directory creation failed at {}: {e}",
-                            dir.display().to_string()
-                        )
-                    );
-                }
-            }
-
-            let store = crate::secrets::SecretStore::new(&zeroclaw_dir, config.secrets.encrypt);
-            config.onepassword_reference_snapshots =
-                collect_onepassword_reference_snapshots(&config);
-            // Decrypt all #[secret]-annotated fields via Configurable derive
-            config = tokio::task::spawn_blocking(move || {
-                config.decrypt_secrets(&store)?;
-                Ok::<_, anyhow::Error>(config)
-            })
+            let config = Self::hydrate_config_file(
+                &zeroclaw_dir,
+                config_path.clone(),
+                workspace_dir.clone(),
+                contents,
+            )
             .await
-            .context("Config secret decryption task failed")??;
+            .map_err(|step| match step {
+                LoadStep::Secret(error) | LoadStep::Override(error) => error,
+            })?;
 
-            // Apply ZEROCLAW_<lowercase_path> env-var overrides. Hard-errors
-            // on any unresolvable path — no silent ignores. Tracks overridden
-            // paths and per-path pre-override snapshots so save() can mask
-            // env-injected values back to the original on-disk state.
-            let applied = crate::env_overrides::apply_env_overrides(&mut config)?;
-            config.env_overridden_paths = applied.paths;
-            config.pre_override_snapshots = applied.snapshots;
-
-            // Validation must NOT prevent the daemon from booting. If
-            // it did, a single broken agent reference would lock the
-            // operator out of `/config` — the only place they can fix
-            // it. Demote to a startup warning; the gateway and dashboard
-            // still come up so the user can navigate to the bad section
-            // and repair it.
-            if let Err(e) = config.validate() {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
-                    "[system] config has validation errors — booting anyway so you \
-                     can fix them via /config or `zeroclaw config set`"
-                );
-            }
-            // Publish the effective post-decryption, post-env-override proxy
-            // configuration before any runtime client or tool is constructed.
-            // Interactive proxy_config updates use the same live state.
             set_runtime_proxy_config(config.proxy.clone());
             ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"path": config.config_path.display().to_string(), "workspace": config.data_dir.display().to_string(), "source": resolution_source.as_str(), "initialized": true})), "Config loaded");
             Ok(config)
@@ -40917,6 +41058,224 @@ audit = "should-be-a-table-not-a-string"
             unsafe { std::env::remove_var("HOME") };
         }
         let _ = fs::remove_dir_all(temp_home).await;
+    }
+
+    /// A variable of the environment of the test process, removed when the
+    /// guard is dropped, whatever way the test ends.
+    struct CheckEnvGuard(&'static str);
+
+    impl CheckEnvGuard {
+        fn set(name: &'static str, value: &str) -> Self {
+            // SAFETY: test-only. The tests that change the environment hold
+            // `env_override_lock`.
+            unsafe { std::env::set_var(name, value) };
+            Self(name)
+        }
+    }
+
+    impl Drop for CheckEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: test-only, under `env_override_lock`.
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    /// Write `body` as the config file of the install at `install`.
+    async fn install_with(install: &Path, body: &str) {
+        fs::create_dir_all(install).await.unwrap();
+        fs::write(install.join("config.toml"), body).await.unwrap();
+    }
+
+    /// What the daemon's load makes of the config file of the install: the
+    /// load of a reload, pointed at the install. The caller holds
+    /// `env_override_lock`.
+    #[allow(clippy::large_futures)]
+    async fn load_of(install: &Path) -> Config {
+        let _var = CheckEnvGuard::set("ZEROCLAW_CONFIG_DIR", &install.display().to_string());
+        Box::pin(Config::load_or_init()).await.unwrap()
+    }
+
+    /// `[security] audit` must be a table: a scalar there makes the load put
+    /// the `[security]` section back at its defaults.
+    const MALFORMED_SECURITY: &str =
+        "schema_version = 4\n\n[security]\naudit = \"a-table-was-expected\"\n";
+
+    /// `[memory]` is not a security-critical section: malformed, it is put
+    /// back at its defaults and the daemon serves the config.
+    const MALFORMED_MEMORY: &str =
+        "schema_version = 4\n\n[memory]\nrecall_soft_timeout_ms = \"not-a-number\"\n";
+
+    #[test]
+    async fn check_for_reload_in_refuses_what_the_load_refuses_to_serve() {
+        let _guard = env_override_lock().await;
+        // The rule of the check is the daemon's own. On the config the load
+        // reads with its `[security]` section at its defaults, the check
+        // refuses, and names that section.
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), MALFORMED_SECURITY).await;
+
+        let loaded = load_of(install.path()).await;
+        assert_eq!(loaded.degraded_security, ["security"]);
+
+        let refused = Config::check_for_reload_in(install.path(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            ReloadRefusal::DegradedSecurity(vec!["security".to_string()])
+        );
+        assert_eq!(refused.names(), ["security"]);
+    }
+
+    #[test]
+    async fn check_for_reload_in_lets_through_what_the_load_serves_at_its_defaults() {
+        let _guard = env_override_lock().await;
+        // A malformed section the daemon does not refuse on is served with
+        // that section at its defaults. The check stops the reload for no
+        // such section: it is no stricter than the daemon.
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), MALFORMED_MEMORY).await;
+
+        let loaded = load_of(install.path()).await;
+        assert!(
+            loaded
+                .degraded_sections
+                .iter()
+                .any(|section| section == "memory"),
+            "the load must put the malformed [memory] section back at its defaults, or this \
+             test proves nothing; it dropped {:?}",
+            loaded.degraded_sections
+        );
+        assert!(loaded.degraded_security.is_empty());
+
+        assert!(
+            Config::check_for_reload_in(install.path(), false)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    async fn check_for_reload_in_refuses_a_file_that_is_not_toml() {
+        let _guard = env_override_lock().await;
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), "this is not valid TOML {{{\n").await;
+
+        let refused = Config::check_for_reload_in(install.path(), false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused,
+            ReloadRefusal::DegradedSecurity(vec![
+                crate::migration::WHOLE_CONFIG_SENTINEL.to_string()
+            ])
+        );
+    }
+
+    #[test]
+    async fn check_for_reload_in_lets_the_sections_through_with_the_flag_of_the_daemon() {
+        let _guard = env_override_lock().await;
+        // With `--allow-degraded-security` the daemon serves a config whose
+        // security-critical sections stand at their defaults, and says so.
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), MALFORMED_SECURITY).await;
+
+        assert!(
+            Config::check_for_reload_in(install.path(), true)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    async fn check_for_reload_in_refuses_a_secret_that_does_not_decrypt() {
+        let _guard = env_override_lock().await;
+        // `api_key` is a field marked as a secret. The value stands encrypted
+        // and the install has no key: it cannot be read.
+        let install = tempfile::tempdir().unwrap();
+        install_with(
+            install.path(),
+            "schema_version = 4\n\n[providers.models.openai.default]\napi_key = \"enc2:00\"\n",
+        )
+        .await;
+
+        let refused = Config::check_for_reload_in(install.path(), false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, ReloadRefusal::Secret);
+        assert_eq!(refused.names(), ["<secret>"]);
+    }
+
+    #[test]
+    async fn check_for_reload_in_refuses_a_variable_that_names_no_path() {
+        let _guard = env_override_lock().await;
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), "schema_version = 4\n").await;
+        let _var = CheckEnvGuard::set("ZEROCLAW_gateway__no_such_field_of_the_config", "1");
+
+        let refused = Config::check_for_reload_in(install.path(), false)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, ReloadRefusal::EnvOverride);
+        assert_eq!(refused.names(), ["<env-override>"]);
+    }
+
+    #[test]
+    async fn check_for_reload_in_changes_the_config_file_in_no_way() {
+        let _guard = env_override_lock().await;
+        // The check reads: a refused config stays on disk as it was.
+        let install = tempfile::tempdir().unwrap();
+        install_with(install.path(), MALFORMED_SECURITY).await;
+        let before = fs::read(install.path().join("config.toml")).await.unwrap();
+
+        assert!(
+            Config::check_for_reload_in(install.path(), false)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            fs::read(install.path().join("config.toml")).await.unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    async fn check_for_reload_in_makes_no_config_file_where_none_stands() {
+        let _guard = env_override_lock().await;
+        // A reload that finds no config file makes a fresh one there, as the
+        // start of an install does, and the daemon does not refuse that. The
+        // check answers the same and writes nothing.
+        let install = tempfile::tempdir().unwrap();
+
+        assert!(
+            Config::check_for_reload_in(install.path(), false)
+                .await
+                .is_ok()
+        );
+
+        assert!(
+            !install.path().join("config.toml").exists(),
+            "the check made a config file: only a load may do that"
+        );
+    }
+
+    #[test]
+    async fn a_reload_refusal_names_a_step_by_a_mark() {
+        // A step has no section to name: the refusal names it by a mark in the
+        // form of the mark of a file that is not TOML. Never a value.
+        assert_eq!(ReloadRefusal::Install.names(), ["<install>"]);
+        assert_eq!(ReloadRefusal::Unreadable.names(), ["<config-file>"]);
+        assert_eq!(ReloadRefusal::Secret.names(), ["<secret>"]);
+        assert_eq!(ReloadRefusal::EnvOverride.names(), ["<env-override>"]);
+        assert_eq!(
+            ReloadRefusal::DegradedSecurity(vec!["users".to_string(), "security".to_string()])
+                .names(),
+            ["users", "security"]
+        );
     }
 
     #[test]
