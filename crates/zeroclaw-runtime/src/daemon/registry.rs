@@ -16,6 +16,79 @@ pub type ChannelRegistryClearer = Arc<dyn Fn() + Send + Sync>;
 
 pub type StarterFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
+/// The listener of a supervised gateway, kept bound from the instance that
+/// stops for a reload to the instance that replaces it.
+///
+/// The daemon owns one for the life of its process and gives every gateway
+/// instance its listener through it. A gateway that stops used to let its
+/// port go at once, so a connection made before the next instance bound was
+/// refused. For a reload the daemon marks that a successor is coming before
+/// it tells the gateway to stop; the instance then keeps its listener here,
+/// and the next instance takes it. A connection made in between is taken by
+/// the listener and waits for that instance. Any other stop lets the port go
+/// as before.
+#[derive(Debug, Default)]
+pub struct GatewayListenerHandover {
+    /// Whether the instance that stops next hands its listener to a
+    /// successor.
+    successor_expected: std::sync::atomic::AtomicBool,
+    /// The listener the instance that stopped kept for its successor.
+    parked: std::sync::Mutex<Option<Arc<tokio::net::TcpListener>>>,
+}
+
+impl GatewayListenerHandover {
+    /// The daemon calls this before it tells the gateway to stop for a
+    /// reload.
+    pub fn expect_successor(&self) {
+        self.successor_expected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Called by the gateway instance that stops, with its listener. Returns
+    /// whether the listener was kept bound for the successor; when it was
+    /// not, the port is let go as the caller lets go of its reference.
+    pub fn park(&self, listener: Arc<tokio::net::TcpListener>) -> bool {
+        if !self
+            .successor_expected
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        *self.locked() = Some(listener);
+        true
+    }
+
+    /// The listener kept for the instance about to serve on `addr`, when one
+    /// was kept and it is bound to that same address. A listener kept for
+    /// another address is let go, and nothing is kept after this call.
+    pub fn take_for(&self, addr: std::net::SocketAddr) -> Option<Arc<tokio::net::TcpListener>> {
+        self.successor_expected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let parked = self.locked().take()?;
+        parked
+            .local_addr()
+            .is_ok_and(|bound| bound == addr)
+            .then_some(parked)
+    }
+
+    /// The daemon calls this when no successor takes the listener after all:
+    /// a reload it had taken is refused while the generation was being taken
+    /// down, or a generation that serves no gateway. The listener kept for the
+    /// successor is let go, and the next stop lets the port go as any stop
+    /// does.
+    pub fn cancel_successor(&self) {
+        self.successor_expected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(self.locked().take());
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Option<Arc<tokio::net::TcpListener>>> {
+        self.parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 #[derive(Clone)]
 pub struct GatewayReloadControls {
     pub shutdown_tx: watch::Sender<bool>,
@@ -24,6 +97,9 @@ pub struct GatewayReloadControls {
     /// can dial the dispatcher over an in-memory duplex instead of the
     /// socket. `None` for a standalone gateway, which has no daemon to dial.
     pub inproc: Option<crate::rpc::inproc::InprocConnector>,
+    /// Where an instance hands its listener when it stops for a reload.
+    /// `None` for a gateway that runs without a daemon.
+    pub listener_handover: Option<Arc<GatewayListenerHandover>>,
     pub(crate) channel_generation_control: Option<Arc<super::ChannelGenerationControl>>,
 }
 
@@ -33,8 +109,16 @@ impl GatewayReloadControls {
             shutdown_tx,
             reload_tx,
             inproc: None,
+            listener_handover: None,
             channel_generation_control: None,
         }
+    }
+
+    /// Give these controls the listener handover of a daemon.
+    #[must_use]
+    pub fn with_listener_handover(mut self, handover: Arc<GatewayListenerHandover>) -> Self {
+        self.listener_handover = Some(handover);
+        self
     }
 
     #[doc(hidden)]
@@ -47,6 +131,7 @@ impl GatewayReloadControls {
             shutdown_tx,
             reload_tx,
             inproc: None,
+            listener_handover: None,
             channel_generation_control: Some(Arc::new(super::ChannelGenerationControl::new(Some(
                 registry_clearer,
             )))),
@@ -411,5 +496,118 @@ mod tests {
             None,
         ));
         std::mem::drop(channels(authority, CancellationToken::new()));
+    }
+
+    // ── The listener a reload hands over ──────────────────────────────
+
+    async fn loopback_listener() -> (Arc<tokio::net::TcpListener>, std::net::SocketAddr) {
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    /// An instance that stops while no successor is expected lets its port
+    /// go, as a gateway always did.
+    #[tokio::test]
+    async fn a_listener_is_kept_only_for_an_expected_successor() {
+        let handover = GatewayListenerHandover::default();
+        let (listener, addr) = loopback_listener().await;
+
+        assert!(!handover.park(Arc::clone(&listener)));
+        drop(listener);
+
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("the port is let go when no successor is expected");
+    }
+
+    /// The successor takes the listener kept for the address it serves on.
+    #[tokio::test]
+    async fn the_successor_takes_the_listener_kept_for_the_same_address() {
+        let handover = GatewayListenerHandover::default();
+        handover.expect_successor();
+        let (listener, addr) = loopback_listener().await;
+
+        assert!(handover.park(Arc::clone(&listener)));
+        drop(listener);
+        assert!(
+            tokio::net::TcpListener::bind(addr).await.is_err(),
+            "the port stays bound for the successor"
+        );
+
+        let taken = handover
+            .take_for(addr)
+            .expect("the successor takes the listener");
+        assert_eq!(taken.local_addr().unwrap(), addr);
+        assert!(handover.take_for(addr).is_none(), "it is taken once");
+
+        // Once taken, a stop with no successor expected lets the port go
+        // again.
+        assert!(!handover.park(taken));
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("the port is let go when the successor stops as any gateway does");
+    }
+
+    /// A listener kept for another address serves no one: the instance that
+    /// bound another address does not take it, and its port is let go.
+    #[tokio::test]
+    async fn a_listener_kept_for_another_address_is_not_taken() {
+        let handover = GatewayListenerHandover::default();
+        handover.expect_successor();
+        let (listener, addr) = loopback_listener().await;
+        handover.park(Arc::clone(&listener));
+        drop(listener);
+
+        assert!(handover.take_for("127.0.0.1:1".parse().unwrap()).is_none());
+
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("a listener nobody takes is let go");
+    }
+
+    /// A gateway that lets the system pick its port binds a new one on every
+    /// start: the address it asks for carries no port to match, so a kept
+    /// listener is never handed to it.
+    #[tokio::test]
+    async fn a_listener_is_never_taken_for_a_port_the_system_picks() {
+        let handover = GatewayListenerHandover::default();
+        handover.expect_successor();
+        let (listener, addr) = loopback_listener().await;
+        handover.park(Arc::clone(&listener));
+        drop(listener);
+
+        let any_port =
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        assert!(
+            handover.take_for(any_port).is_none(),
+            "the address asked for carries no port"
+        );
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("the kept listener is let go: nothing takes it");
+    }
+
+    /// A reload the daemon refuses while taking the generation down has no
+    /// successor: the listener kept for it is let go at once, and the stop
+    /// that follows lets the port go as any stop does.
+    #[tokio::test]
+    async fn a_cancelled_successor_takes_nothing_and_the_port_is_let_go() {
+        let handover = GatewayListenerHandover::default();
+        handover.expect_successor();
+        let (listener, addr) = loopback_listener().await;
+        handover.park(Arc::clone(&listener));
+        drop(listener);
+
+        handover.cancel_successor();
+        tokio::net::TcpListener::bind(addr)
+            .await
+            .expect("the listener kept for a successor that will not come is let go");
+
+        let (later, _) = loopback_listener().await;
+        assert!(
+            !handover.park(later),
+            "after the cancel a stop lets the port go as any stop does"
+        );
     }
 }

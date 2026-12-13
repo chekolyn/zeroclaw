@@ -1,6 +1,11 @@
 //! HTTP routes for the Quickstart flow.
 
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{ConnectInfo, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
 use serde::{Deserialize, Serialize};
 use zeroclaw_config::presets::BuilderSubmission;
 use zeroclaw_runtime::quickstart::{
@@ -89,6 +94,7 @@ pub async fn handle_dismiss(
 pub async fn handle_apply(
     State(state): State<AppState>,
     principal: crate::principal_gate::RequestPrincipal,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Json(submission): Json<BuilderSubmission>,
 ) -> axum::response::Response {
     let cfg_guard = match state.begin_config_commit().await {
@@ -145,7 +151,7 @@ pub async fn handle_apply(
     let task =
         zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
             let _reservation = reservation;
-            apply_reserved(state, submission, authorization, cfg_guard).await
+            apply_reserved(peer, state, submission, authorization, cfg_guard).await
         }));
     match task.await {
         Ok(response) => response,
@@ -160,6 +166,7 @@ pub async fn handle_apply(
 }
 
 async fn apply_reserved(
+    peer: std::net::SocketAddr,
     state: AppState,
     submission: BuilderSubmission,
     authorization: crate::principal_gate::ConfigWriteAuthorization,
@@ -240,7 +247,7 @@ async fn apply_reserved(
             state
                 .pending_reload
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let reload_signalled = signal_daemon_reload(&state);
+            let reload_signalled = signal_daemon_reload(&state, peer);
             ApplyResult::Applied {
                 agent,
                 daemon_restarted: reload_signalled,
@@ -258,7 +265,7 @@ async fn apply_reserved(
             state
                 .pending_reload
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = signal_daemon_reload(&state);
+            let _ = signal_daemon_reload(&state, peer);
             ApplyResult::Errors { errors }
         }
         Err(errors) => ApplyResult::Errors { errors },
@@ -266,7 +273,7 @@ async fn apply_reserved(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-fn signal_daemon_reload(state: &AppState) -> bool {
+fn signal_daemon_reload(state: &AppState, peer: std::net::SocketAddr) -> bool {
     let Some(reload_tx) = state.reload_tx.clone() else {
         ::zeroclaw_log::record!(
             WARN,
@@ -280,28 +287,24 @@ fn signal_daemon_reload(state: &AppState) -> bool {
         return false;
     };
     ::zeroclaw_log::record!(
-        INFO,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start),
-        "quickstart: daemon reload signalled"
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs({
+            let mut attrs = crate::reload_requester_attrs(peer);
+            attrs["surface"] = serde_json::json!("gateway-quickstart");
+            attrs
+        }),
+        "admin reload requested"
     );
-    let shutdown_tx = state.shutdown_tx.clone();
     state
         .pending_reload
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let started = std::time::Instant::now();
+    // The gateway is not told to stop here. The daemon stops it itself once
+    // it has taken the reload, so a reload the daemon aborts finds this
+    // gateway still serving.
     zeroclaw_spawn::spawn!(async move {
+        // The answer of the request is written before the daemon acts on it.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let _ = shutdown_tx.send(true);
         let _ = reload_tx.send(true);
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
-                .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                .with_attrs(::serde_json::json!({
-                    "elapsed_ms": started.elapsed().as_millis() as u64,
-                })),
-            "quickstart: daemon reload dispatched"
-        );
     });
     true
 }
@@ -351,9 +354,14 @@ mod tests {
                 personality_files: vec![],
             },
         };
-        let response = handle_apply(State(state.clone()), None, Json(submission()))
-            .await
-            .into_response();
+        let response = handle_apply(
+            State(state.clone()),
+            None,
+            ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Json(submission()),
+        )
+        .await
+        .into_response();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -373,9 +381,14 @@ mod tests {
         assert!(!workspace.exists());
 
         drop(cleanup);
-        let response = handle_apply(State(state.clone()), None, Json(submission()))
-            .await
-            .into_response();
+        let response = handle_apply(
+            State(state.clone()),
+            None,
+            ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Json(submission()),
+        )
+        .await
+        .into_response();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();

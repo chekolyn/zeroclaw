@@ -1313,10 +1313,11 @@ pub async fn run_gateway(
     // supervised gateway reuses its sender and history and installs nothing;
     // a standalone gateway (`None`) builds and installs its own.
     external_event_bus: Option<zeroclaw_runtime::observability::EventBus>,
-    // Reload controls owned by the daemon for supervised runs. RPC reloads
-    // write to `shutdown_tx` before signalling daemon reload so the listener
-    // releases its socket before the replacement gateway binds. /admin/reload
-    // writes to both controls directly. Standalone gateway passes `None`.
+    // Reload controls owned by the daemon for supervised runs. A request to
+    // reload writes to `reload_tx` alone. The daemon alone writes to
+    // `shutdown_tx`, and only once it has taken the reload; the instance that
+    // stops then keeps its listener for the instance that replaces it
+    // through `listener_handover`. Standalone gateway passes `None`.
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     // TUI session registry from the daemon for the /api/tuis endpoint.
     tui_registry: Option<Arc<zeroclaw_runtime::rpc::tui_identity::TuiRegistry>>,
@@ -1480,7 +1481,27 @@ pub async fn run_gateway_with_plugin_webhooks(
             zeroclaw_infra::fallback_gateway_bind_socket_addr(port)
         }
     };
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Where this instance's listener goes when it stops for a reload.
+    // Kept apart: the controls are handed to the state below.
+    let listener_handover = reload_controls
+        .as_ref()
+        .and_then(|controls| controls.listener_handover.clone());
+    let listener = match listener_handover
+        .as_ref()
+        .and_then(|handover| handover.take_for(addr))
+    {
+        // A reload: the instance this one replaces kept its listener bound
+        // for this one, so no connection was refused in between.
+        Some(listener) => {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                "Gateway: serving on the listener the instance it replaces kept for it"
+            );
+            listener
+        }
+        None => std::sync::Arc::new(tokio::net::TcpListener::bind(addr).await?),
+    };
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
     let display_addr = format!("{host}:{actual_port}");
@@ -3230,7 +3251,18 @@ pub async fn run_gateway_with_plugin_webhooks(
     }
     // Let go of the port at once, as `axum::serve` does: a connection made
     // from here on is refused, not accepted into a backlog nothing serves.
-    drop(listener);
+    // The one exception is a reload: the daemon said a successor takes this
+    // listener, so it stays bound here for that instance, and a connection
+    // made from here on waits in it. The listener is kept as soon as the
+    // accept loop has ended; an instance the daemon aborts before it reaches
+    // this point lets the port go, as a gateway that stops for any other
+    // reason does.
+    match listener_handover.as_ref() {
+        Some(handover) => {
+            handover.park(listener);
+        }
+        None => drop(listener),
+    }
     // And stop taking relay-forwarded dashboard connections: the bridge
     // refuses them until the next generation attaches.
     drop(dashboard_feed);
@@ -3860,22 +3892,24 @@ pub(crate) async fn run_gateway_chat_with_tools(
             session_key = %span_session_key,
         );
         use ::zeroclaw_log::Instrument as _;
-        let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
-            turn_usage.clone(),
-            zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    zeroclaw_api::ingress::TurnOrigin::Interactive,
-                    Some(execution_admission),
-                )
-                .instrument(turn_span),
+        let response = Box::pin(
+            zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
+                turn_usage.clone(),
+                zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                    cost_tracking_context,
+                    zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
+                        config,
+                        state.config.clone(),
+                        &agent_alias,
+                        message,
+                        session_id,
+                        zeroclaw_api::ingress::TurnOrigin::Interactive,
+                        Some(execution_admission),
+                    )
+                    .instrument(turn_span),
+                ),
             ),
-        ))
+        )
         .await?;
         Ok(GatewayChatOutcome { response })
     }
@@ -5796,6 +5830,17 @@ fn admin_reload_gate(
     }
 }
 
+/// What the record of a reload request says about who asked: the caller's
+/// address, and whether it is this host. A reload starts by taking the
+/// generation that serves down, and the records of the daemon name what it
+/// waited for but never who asked; this names the caller.
+pub(crate) fn reload_requester_attrs(peer: SocketAddr) -> serde_json::Value {
+    serde_json::json!({
+        "caller": peer.to_string(),
+        "caller_is_loopback": peer.ip().is_loopback(),
+    })
+}
+
 async fn handle_admin_reload(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -5883,11 +5928,13 @@ async fn handle_admin_reload(
         zeroclaw_config::schema::Config::check_for_reload_in(&install_dir, false).await
     {
         let refused = refusal.names();
+        let mut attrs = reload_requester_attrs(peer);
+        attrs["refused"] = serde_json::json!(refused);
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(serde_json::json!({ "refused": refused })),
+                .with_attrs(attrs),
             "admin reload refused: the config on disk is one the daemon would not serve; \
              nothing was reloaded and the config in place is served on"
         );
@@ -5903,10 +5950,14 @@ async fn handle_admin_reload(
         ));
     }
 
+    // Who asked is written at WARNING with the caller's address. A reload
+    // takes down the generation that serves, and a reload nobody can account
+    // for was, until now, a line at INFO that the log of the pod never keeps.
     ::zeroclaw_log::record!(
-        INFO,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-        "admin reload request received"
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_attrs(reload_requester_attrs(peer)),
+        "admin reload requested"
     );
     // Clear the pending-reload flag before the daemon supervisor brings up
     // the new gateway instance. The fresh instance starts with the flag
@@ -5915,15 +5966,12 @@ async fn handle_admin_reload(
     state
         .pending_reload
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let shutdown_tx = state.shutdown_tx.clone();
-    // Brief delay so the HTTP response flushes before tear-down begins.
-    zeroclaw_spawn::spawn!(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        // Drain axum first so the listener releases.
-        let _ = shutdown_tx.send(true);
-        // Then signal the daemon to re-read disk and re-spawn subsystems.
-        let _ = reload_tx.send(true);
-    });
+    // Only the daemon stops this gateway, and only once it has taken the
+    // reload: it first waits, within a bound, for the work it admitted into
+    // this generation to end. A reload it aborts, because that work outlives
+    // the bound, takes nothing down, and this gateway is then found still
+    // serving.
+    let _ = reload_tx.send(true);
 
     Ok((
         StatusCode::OK,
@@ -15084,28 +15132,319 @@ data: [DONE]\n\n";
     async fn admin_reload_of_a_config_the_daemon_serves_is_taken() {
         // The control of the refusal test: with a config the daemon serves
         // (one malformed section it runs at its defaults), the request is
-        // taken and the reload is signalled after the usual delay. So a
-        // refusal in the other test comes from the config and not from the
-        // channels of the test.
+        // taken and the daemon is asked to reload at once. So a refusal in
+        // the other test comes from the config and not from the channels of
+        // the test.
+        //
+        // The requester does not stop the gateway itself. The daemon stops
+        // it only once it has taken the reload: a reload that the daemon
+        // aborts, because the work it admitted outlives its bound, then
+        // finds the gateway still serving.
         let tmp = tempfile::tempdir().unwrap();
         write_install_config(&tmp, SERVED_CONFIG_MALFORMED_MEMORY);
-        let (state, mut shutdown_rx, mut reload_rx) = admin_reload_state_with_channels(&tmp);
+        let (state, shutdown_rx, mut reload_rx) = admin_reload_state_with_channels(&tmp);
         let resp =
             handle_admin_reload(State(state), ConnectInfo(loopback_peer()), HeaderMap::new())
                 .await
                 .unwrap()
                 .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
-        tokio::time::timeout(std::time::Duration::from_secs(3), shutdown_rx.changed())
-            .await
-            .expect("the listener closes after a taken request")
-            .expect("the channel of the shutdown lives until it is signalled");
-        assert!(*shutdown_rx.borrow());
         tokio::time::timeout(std::time::Duration::from_secs(3), reload_rx.changed())
             .await
-            .expect("the daemon is asked to reload after a taken request")
+            .expect("the daemon is asked to reload for a taken request")
             .expect("the channel of the reload lives until it is signalled");
         assert!(*reload_rx.borrow());
+        assert!(
+            !*shutdown_rx.borrow(),
+            "the requester does not stop the gateway: the daemon decides that"
+        );
+    }
+
+    /// The record of this test, with this message, that `is_mine` accepts,
+    /// read from the log broadcast until a short deadline has passed.
+    ///
+    /// The broadcast is process-wide. Records of the tests that run beside
+    /// this one arrive here too, so a test reads its own record by what the
+    /// record holds; and a test that runs a gateway replaces the hook this
+    /// receiver is on, so a channel that closed is exchanged for the one
+    /// installed in its place.
+    #[allow(clippy::await_holding_lock)]
+    async fn recorded(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message: &str,
+        is_mine: impl Fn(&serde_json::Value) -> bool,
+    ) -> Option<serde_json::Value> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(value)) => {
+                    let written = value.get("message").and_then(|v| v.as_str()) == Some(message);
+                    if written && is_mine(&value) {
+                        return Some(value);
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    *rx = zeroclaw_log::subscribe_or_install();
+                }
+                Err(_elapsed) => return None,
+            }
+        }
+    }
+
+    /// Whether a record names `caller` as the one who asked.
+    fn called_from(caller: &'static str) -> impl Fn(&serde_json::Value) -> bool {
+        move |record: &serde_json::Value| {
+            record["attributes"]["caller"] == serde_json::json!(caller)
+        }
+    }
+
+    const RELOAD_REQUESTED: &str = "admin reload requested";
+
+    /// The record of a reload request is at WARNING and names the caller,
+    /// so who asked for a reload can be read where the gateway's logs go.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn admin_reload_records_the_requester_with_its_address() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        // A test that runs a gateway installs its own process-wide log hook.
+        // It holds this lock, and so does this test, so no gateway runs
+        // beside it while its own request is recorded.
+        let _no_gateway_run = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_install_config(&tmp, SERVED_CONFIG_MALFORMED_MEMORY);
+        let (state, _, _) = admin_reload_state_with_channels(&tmp);
+        handle_admin_reload(
+            State(state),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41_001))),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let record = recorded(&mut rx, RELOAD_REQUESTED, called_from("127.0.0.1:41001"))
+            .await
+            .expect("a reload request from this host is recorded");
+        assert_eq!(record["severity_text"], "WARN");
+        assert_eq!(record["attributes"]["caller"], "127.0.0.1:41001");
+        assert_eq!(record["attributes"]["caller_is_loopback"], true);
+
+        // A caller from another host, admitted by its token.
+        let tmp = tempfile::tempdir().unwrap();
+        write_install_config(&tmp, SERVED_CONFIG_MALFORMED_MEMORY);
+        let state = admin_reload_state(&tmp, true, true, &["zc_test_token".to_string()]);
+        handle_admin_reload(
+            State(state),
+            ConnectInfo(SocketAddr::from(([203, 0, 113, 50], 41_002))),
+            bearer_headers("zc_test_token"),
+        )
+        .await
+        .unwrap();
+
+        let record = recorded(&mut rx, RELOAD_REQUESTED, called_from("203.0.113.50:41002"))
+            .await
+            .expect("the request from another host is recorded too");
+        assert_eq!(record["severity_text"], "WARN");
+        assert_eq!(record["attributes"]["caller"], "203.0.113.50:41002");
+        assert_eq!(record["attributes"]["caller_is_loopback"], false);
+    }
+
+    /// The request of a reload the gateway refuses names the caller too.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn refused_admin_reload_records_the_requester() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        // A test that runs a gateway installs its own process-wide log hook.
+        // It holds this lock, and so does this test, so no gateway runs
+        // beside it while its own request is recorded.
+        let _no_gateway_run = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_install_config(&tmp, &refused_security_config());
+        let (state, _, _) = admin_reload_state_with_channels(&tmp);
+        let err = handle_admin_reload(
+            State(state),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41_003))),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("a config the daemon would refuse is not answered with 200");
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let record = recorded(
+            &mut rx,
+            "admin reload refused: the config on disk is one the daemon would not serve; \
+             nothing was reloaded and the config in place is served on",
+            called_from("127.0.0.1:41003"),
+        )
+        .await
+        .expect("the refusal is recorded");
+        assert_eq!(record["severity_text"], "WARN");
+        assert_eq!(record["attributes"]["caller"], "127.0.0.1:41003");
+    }
+
+    fn reload_test_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Config {
+        let config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config
+    }
+
+    fn readiness_reporter() -> (
+        zeroclaw_runtime::daemon::GatewayReadinessReporter,
+        tokio::sync::watch::Receiver<Option<SocketAddr>>,
+    ) {
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(None);
+        (
+            zeroclaw_runtime::daemon::GatewayReadinessReporter::new(move |addr| {
+                let _ = ready_tx.send(Some(addr));
+            }),
+            ready_rx,
+        )
+    }
+
+    /// Start one gateway instance on `port` that parks its listener in
+    /// `handover` when the daemon expects a successor. Returns the sender of
+    /// its stop, the receiver of its readiness and its task.
+    fn spawn_reloading_gateway(
+        port: u16,
+        handover: &std::sync::Arc<zeroclaw_runtime::daemon::GatewayListenerHandover>,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<Option<SocketAddr>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let config = reload_test_config(&tempfile::tempdir().unwrap());
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let (reload_tx, _) = tokio::sync::watch::channel(false);
+        let reload_controls = zeroclaw_runtime::daemon::GatewayReloadControls::standalone(
+            shutdown_tx.clone(),
+            reload_tx,
+        )
+        .with_listener_handover(std::sync::Arc::clone(handover));
+        let (readiness, ready_rx) = readiness_reporter();
+        let handle = zeroclaw_spawn::spawn!(async move {
+            run_gateway(
+                "127.0.0.1",
+                port,
+                config,
+                None,
+                Some(reload_controls),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(readiness),
+            )
+            .await
+        });
+        (shutdown_tx, ready_rx, handle)
+    }
+
+    async fn wait_ready(ready_rx: &mut tokio::sync::watch::Receiver<Option<SocketAddr>>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            ready_rx.wait_for(Option::is_some).await.unwrap();
+        })
+        .await
+        .expect("gateway should report its successful bind");
+    }
+
+    /// A reload swaps the gateway under a listener that never stops
+    /// accepting. The instance that stops for a reload keeps its listener
+    /// bound for the instance that replaces it: a connection made between the
+    /// two is taken, not refused, and the successor answers it.
+    #[tokio::test]
+    async fn a_reloading_gateway_hands_its_listener_to_its_successor() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // `run_gateway` binds the process-global pricing config handle.
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let port_probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = port_probe.local_addr().unwrap().port();
+        drop(port_probe);
+
+        let handover =
+            std::sync::Arc::new(zeroclaw_runtime::daemon::GatewayListenerHandover::default());
+        let (shutdown_tx, mut ready_rx, first) = spawn_reloading_gateway(port, &handover);
+        wait_ready(&mut ready_rx).await;
+
+        // The daemon expects a successor before it tells the gateway to stop.
+        handover.expect_successor();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("the first instance returns after it was told to stop")
+            .expect("the first instance's task does not panic")
+            .expect("the first instance shuts down gracefully");
+
+        // Between the two instances the listener is held: a connection is
+        // taken, and nothing else can bind the port.
+        let mut taken = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .expect("a connection made between the two instances is not refused")
+        .expect("the listener of the reload stays bound");
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+            "the listener is held for the successor, not released"
+        );
+
+        let (shutdown_tx, mut ready_rx, second) = spawn_reloading_gateway(port, &handover);
+        wait_ready(&mut ready_rx).await;
+
+        // The connection taken between the two is answered by the successor.
+        taken
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let read = taken.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                response.extend_from_slice(&buffer[..read]);
+            }
+        })
+        .await;
+        assert!(
+            answered.is_ok(),
+            "the successor answers the connection its predecessor left waiting"
+        );
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "the successor answers the health check: {response}"
+        );
+
+        // A stop with no successor expected releases the port, as it always did.
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the second instance returns after it was told to stop")
+            .expect("the second instance's task does not panic")
+            .expect("the second instance shuts down gracefully");
+        std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("a gateway that stops with no successor releases its listener");
     }
 
     #[test]

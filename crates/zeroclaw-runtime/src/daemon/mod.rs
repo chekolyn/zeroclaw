@@ -392,7 +392,9 @@ impl Drop for StartupReadinessAttempt {
 }
 
 mod registry;
-pub use registry::{DaemonInboundAuthority, DaemonRegistry, GatewayReloadControls};
+pub use registry::{
+    DaemonInboundAuthority, DaemonRegistry, GatewayListenerHandover, GatewayReloadControls,
+};
 
 const STATUS_FLUSH_SECONDS: u64 = 5;
 
@@ -419,7 +421,7 @@ pub(crate) fn scheduler_clean_shutdown_observed() -> bool {
 }
 
 async fn wait_for_exit_signal(
-    mut reload_rx: tokio::sync::watch::Receiver<bool>,
+    reload_rx: &mut tokio::sync::watch::Receiver<bool>,
     ephemeral: bool,
     client_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<DaemonExit> {
@@ -677,6 +679,13 @@ async fn classify_gateway_bind_outcome(
     }
 }
 
+/// Run one generation of the daemon.
+///
+/// `gateway_listener_handover` carries the gateway's listener from this
+/// generation to the one that replaces it on a reload. A caller that re-enters
+/// `run` after `DaemonExit::Reload` must pass the same handover to every
+/// generation: one made anew per generation finds no listener to take, and its
+/// gateway cannot bind the port the generation before kept for it.
 pub async fn run(
     mut config: Config,
     host: String,
@@ -684,6 +693,7 @@ pub async fn run(
     registry: DaemonRegistry,
     ephemeral: bool,
     startup_feedback_enabled: bool,
+    gateway_listener_handover: std::sync::Arc<GatewayListenerHandover>,
 ) -> Result<DaemonExit> {
     config.gateway.host = host.clone();
     if port != 0 {
@@ -697,6 +707,7 @@ pub async fn run(
         registry,
         ephemeral,
         startup_feedback_enabled,
+        gateway_listener_handover,
     )
     .await?;
     // `run` owns its guard for one invocation: shutdown released it inside
@@ -712,6 +723,10 @@ pub async fn run(
 /// ownership retained and returned to the caller, so the next daemon
 /// generation can adopt it without an unlocked read/reacquire interval. On
 /// shutdown or error the guard is released here.
+///
+/// `gateway_listener_handover` carries the gateway's listener from a
+/// generation to the one that replaces it on a reload; the caller owns one
+/// for the life of its process and passes the same one to every generation.
 pub async fn run_with_authority(
     live_config_authority: crate::LiveConfigAuthority,
     host: String,
@@ -719,6 +734,7 @@ pub async fn run_with_authority(
     mut registry: DaemonRegistry,
     ephemeral: bool,
     startup_feedback_enabled: bool,
+    gateway_listener_handover: std::sync::Arc<GatewayListenerHandover>,
 ) -> Result<(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
@@ -760,7 +776,7 @@ pub async fn run_with_authority(
 
     // Reload channel: gateway's /admin/reload writes here; our wait loop
     // (below) selects on it alongside OS signals. Cross-platform.
-    let (reload_tx, reload_rx) = tokio::sync::watch::channel::<bool>(false);
+    let (reload_tx, mut reload_rx) = tokio::sync::watch::channel::<bool>(false);
 
     let channels_cancel = tokio_util::sync::CancellationToken::new();
     let channel_generation_control = std::sync::Arc::new(ChannelGenerationControl::new(
@@ -869,6 +885,7 @@ pub async fn run_with_authority(
             shutdown_tx: gateway_shutdown_tx.clone(),
             reload_tx: reload_tx.clone(),
             inproc: Some(inproc_connector.clone()),
+            listener_handover: Some(std::sync::Arc::clone(&gateway_listener_handover)),
             channel_generation_control: Some(channel_generation_control.clone()),
         };
         let gateway_tui_registry = tui_registry.clone();
@@ -919,6 +936,12 @@ pub async fn run_with_authority(
                 }
             },
         ));
+    }
+
+    // A generation that serves no gateway has no successor: a listener the
+    // generation before kept for it is let go.
+    if !gateway_required {
+        gateway_listener_handover.cancel_successor();
     }
 
     if crate::control_plane::control_plane().is_none()
@@ -1391,8 +1414,14 @@ pub async fn run_with_authority(
     // Wait for shutdown (SIGINT/SIGTERM/Ctrl+C), reload (in-process channel),
     // or an unrecoverable initial socket ownership conflict.
     let rpc_connection_count = socket_client_count.clone();
-    let exit = wait_for_exit_signal(reload_rx, ephemeral, socket_client_count);
-    tokio::pin!(exit);
+    // The wait borrows the reload channel. It is owned here, not pinned in
+    // place, so that it can be let go of once it has answered and the
+    // reload attempts below can take the channel.
+    let mut exit = Box::pin(wait_for_exit_signal(
+        &mut reload_rx,
+        ephemeral,
+        std::sync::Arc::clone(&socket_client_count),
+    ));
 
     let startup_result = if socket_required {
         let socket_startup = await_socket_startup(socket_startup_rx);
@@ -1425,15 +1454,42 @@ pub async fn run_with_authority(
                         let mut stderr = std::io::stderr().lock();
                         let _ = echo_daemon_ready_to_terminal(&config, readiness, &mut stderr);
                     }
-                    exit.await
+                    exit.as_mut().await
                 }
             }
         }
         Ok(None) => {
             record_daemon_started(&config, &host, port);
-            exit.await
+            exit.as_mut().await
         }
     };
+    drop(exit);
+    // A reload is taken only when the work admitted into this generation has
+    // ended, and nothing is taken down before that. Each request waits for
+    // at most RELOAD_DRAIN_BOUND: one whose work outlives it is aborted and
+    // the daemon goes on serving until its next signal.
+    let mut exit_result = exit_result;
+    loop {
+        if !matches!(exit_result, Ok(DaemonExit::Reload)) {
+            break;
+        }
+        let next_exit = wait_for_exit_signal(
+            &mut reload_rx,
+            ephemeral,
+            std::sync::Arc::clone(&socket_client_count),
+        );
+        match await_reload_that_can_proceed(&live_config_authority, RELOAD_DRAIN_BOUND, next_exit)
+            .await
+        {
+            ReloadAttempt::Proceed => break,
+            ReloadAttempt::Exit(exit) => {
+                // A shutdown (or a failure) ends the daemon; a request asked
+                // meanwhile is one more attempt.
+                exit_result = exit;
+            }
+        }
+    }
+
     match &exit_result {
         Ok(exit) => crate::health::mark_component_error(
             "daemon",
@@ -1452,6 +1508,19 @@ pub async fn run_with_authority(
     // The gateway stops on its own shutdown signal, not the cancellation
     // token. Without it the gateway is aborted at the grace window below and
     // never withdraws what it published, such as its tunnel forwards.
+    //
+    // A reload's successor takes the gateway's listener. That is said before
+    // the gateway is told to stop, so the instance that stops keeps the
+    // listener bound for the instance that replaces it. Only one instance may
+    // accept on that listener at a time, and two facts above keep it so: the
+    // channel token was cancelled first, so the gateway's own supervisor
+    // does not start another instance of this generation once the stopping
+    // one returns; and every component handle is joined below before this
+    // function returns, so the next generation starts its instance only
+    // after this one is gone.
+    if matches!(&exit_result, Ok(DaemonExit::Reload)) {
+        gateway_listener_handover.expect_successor();
+    }
     let _ = gateway_shutdown_tx.send(true);
 
     // Retire the accepted RPC connections before the component handles are
@@ -1488,7 +1557,13 @@ pub async fn run_with_authority(
     // internal absolute deadline is five seconds, and a reload may start a
     // replacement generation only after this owner has actually retired.
     let channels_retired = retire_channels_supervisor(channels_handle).await;
-    let exit_result = settle_exit_against_channel_retirement(exit_result, channels_retired);
+    let mut exit_result = settle_exit_against_channel_retirement(exit_result, channels_retired);
+    // A reload refused from here on has no successor. The gateway was told a
+    // successor would take its listener; it is let go, so the shutdown that
+    // follows refuses connections instead of holding them unanswered.
+    if !matches!(&exit_result, Ok(DaemonExit::Reload)) {
+        gateway_listener_handover.cancel_successor();
+    }
 
     // Grace window for cooperative shutdown of each component supervisor. The
     // RPC listeners are already past their own drain by this point, so this
@@ -1520,11 +1595,27 @@ pub async fn run_with_authority(
     // A reload transfers process ownership continuously into the next daemon
     // generation: drain with the guard retained and hand it back to the
     // caller. Shutdown and errors release ownership here, as before.
+    //
+    // The drain of a reload is bounded. It was closed before anything was
+    // taken down, when nothing admitted into it was running; what it waits
+    // for now is a parked session letting go of its lease as the ingress that
+    // owned it went away. One that is still held after RELOAD_DRAIN_BOUND
+    // belongs to nothing that will let go: the reload is refused.
     let transferred_ownership = if matches!(&exit_result, Ok(DaemonExit::Reload)) {
-        live_config_authority
-            .drain_agent_lifecycle_retaining_ownership()
-            .await;
-        live_config_authority.take_process_ownership()
+        let drained = tokio::time::timeout(
+            RELOAD_DRAIN_BOUND,
+            live_config_authority.drain_agent_lifecycle_retaining_ownership(),
+        )
+        .await
+        .is_ok();
+        exit_result = settle_reload_against_session_drain(exit_result, drained);
+        let ownership = live_config_authority.take_process_ownership();
+        if matches!(exit_result, Ok(DaemonExit::Reload)) {
+            ownership
+        } else {
+            gateway_listener_handover.cancel_successor();
+            None
+        }
     } else {
         live_config_authority.drain_agent_lifecycle().await;
         None
@@ -1826,6 +1917,113 @@ fn settle_exit_against_channel_retirement(
          down instead so a replacement generation cannot overlap it"
     );
     Ok(DaemonExit::Shutdown)
+}
+
+/// Decide what a reload may do once the last drain of its generation was
+/// attempted. That drain waits for sessions parked on the ingress the
+/// teardown took down. A reload closed its generation before any of that was
+/// taken down, when nothing admitted into it was running, so a session still
+/// held now belongs to nothing that will let go of it: waiting for it is how
+/// a reload used to hang until its liveness probe ended the process. The
+/// reload is then refused and downgraded to a shutdown, as the refusals
+/// above are. Shutdown exits and failures are returned unchanged.
+fn settle_reload_against_session_drain(
+    exit_result: Result<DaemonExit>,
+    drained: bool,
+) -> Result<DaemonExit> {
+    if drained || !matches!(exit_result, Ok(DaemonExit::Reload)) {
+        return exit_result;
+    }
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(::serde_json::json!({
+                "waited_seconds": RELOAD_DRAIN_BOUND.as_secs(),
+            })),
+        "Reload refused: a session of the retiring generation outlived the ingress that served \
+         it; shutting down instead so a replacement generation cannot overlap it"
+    );
+    Ok(DaemonExit::Shutdown)
+}
+
+/// How long a reload waits for the work admitted into the generation that
+/// serves. A reload is asked while agents may be mid-turn — a delegate, a
+/// scheduled job, a channel turn — and such work runs for as long as it runs.
+/// A reload that waits for it without a bound closes its listener first and
+/// then waits for good: the gateway refuses every connection until a liveness
+/// probe ends the process. The bound keeps the wait far below the budget of
+/// that probe, and a reload that reaches it leaves the generation whole.
+const RELOAD_DRAIN_BOUND: Duration = Duration::from_secs(60);
+
+/// What became of one request to reload the daemon.
+#[derive(Debug)]
+enum ReloadAttempt {
+    /// The work of the generation has ended and the generation is closed:
+    /// the reload may proceed.
+    Proceed,
+    /// Another signal of the daemon ended the wait before that. It decides
+    /// what happens next: a shutdown shuts down, and a request to reload that
+    /// was asked meanwhile starts over.
+    Exit(Result<DaemonExit>),
+}
+
+/// Take one request to reload the daemon.
+///
+/// Nothing is taken down here. The daemon waits, for at most `bound`, for the
+/// work admitted into the generation that serves to end, and the generation
+/// closes the moment nothing runs. Until then the gateway keeps serving, the
+/// agents keep working and new work is still admitted.
+///
+/// When the bound is spent the reload is aborted: the generation is exactly
+/// as it was, and `next_exit` decides what the daemon does next. `next_exit`
+/// is the daemon's next signal; it is kept alive across the wait, so a
+/// shutdown that arrives while the reload waits is not lost and is not held
+/// up.
+async fn await_reload_that_can_proceed<E>(
+    live_config_authority: &crate::LiveConfigAuthority,
+    bound: Duration,
+    next_exit: E,
+) -> ReloadAttempt
+where
+    E: std::future::Future<Output = Result<DaemonExit>>,
+{
+    tokio::pin!(next_exit);
+    let drained = tokio::select! {
+        // A signal that has arrived already wins over a drain that has only
+        // just ended.
+        biased;
+        exit = &mut next_exit => return ReloadAttempt::Exit(exit),
+        drained = live_config_authority.drain_running_work_for_reload(bound) => drained,
+    };
+    match drained {
+        Ok(()) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Success),
+                "reload proceeds: the work of the generation has ended; taking the generation \
+                 down"
+            );
+            ReloadAttempt::Proceed
+        }
+        Err(pending) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_attrs(::serde_json::json!({
+                        "drain_bound_ms": bound.as_millis() as u64,
+                        "pending_aliases": pending.pending_aliases,
+                        "active_config_writes": pending.active_config_writes,
+                    })),
+                "reload aborted: admitted agent work outlived the drain bound; nothing was \
+                 taken down and this generation serves on"
+            );
+            ReloadAttempt::Exit(next_exit.await)
+        }
+    }
 }
 
 /// Pause before the RPC plane's one retry of a failed session-store open.
@@ -3439,7 +3637,15 @@ mod tests {
         ));
         let exit = tokio::time::timeout(
             Duration::from_secs(25),
-            run(config, "127.0.0.1".to_string(), 0, registry, false, false),
+            run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                false,
+                false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            ),
         )
         .await
         .expect("daemon finishes inside the drain budget plus component grace")
@@ -3582,6 +3788,234 @@ mod tests {
         );
     }
 
+    // ── The bound on a reload's drain ─────────────────────────────────
+
+    const RELOAD_ABORTED: &str = "reload aborted: admitted agent work outlived the drain bound; \
+         nothing was taken down and this generation serves on";
+    const RELOAD_PROCEEDS: &str =
+        "reload proceeds: the work of the generation has ended; taking the generation down";
+    const RELOAD_TEST_BOUND: Duration = Duration::from_millis(120);
+
+    /// A reload whose admitted work outlives the bound is aborted. Nothing is
+    /// taken down: the generation admits work as before, the daemon waits
+    /// for its next signal, and a record at WARNING names what was running.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn reload_whose_work_outlives_the_bound_is_aborted_and_the_generation_goes_on() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let tmp = TempDir::new().unwrap();
+        let authority = crate::LiveConfigAuthority::new(test_config(&tmp));
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let signal_after_the_bound = zeroclaw_spawn::spawn!(async move {
+            tokio::time::sleep(RELOAD_TEST_BOUND * 3).await;
+            signal_tx.send(()).ok();
+        });
+
+        let exit = await_reload_that_can_proceed(&authority, RELOAD_TEST_BOUND, async move {
+            signal_rx.await.unwrap();
+            Ok(DaemonExit::Shutdown)
+        })
+        .await;
+        signal_after_the_bound.await.unwrap();
+
+        assert!(
+            matches!(exit, ReloadAttempt::Exit(Ok(DaemonExit::Shutdown))),
+            "after an abort the next signal decides: {exit:?}"
+        );
+        assert!(
+            lifecycle.reserve_turn("alpha").is_ok(),
+            "an aborted reload leaves the generation open"
+        );
+        let aborted = recv_log_event(&mut rx, RELOAD_ABORTED).await;
+        assert_eq!(
+            aborted["attributes"]["pending_aliases"],
+            serde_json::json!(["alpha"])
+        );
+        assert_eq!(
+            aborted["attributes"]["drain_bound_ms"],
+            RELOAD_TEST_BOUND.as_millis() as u64
+        );
+        drop(turn);
+    }
+
+    /// A reload whose admitted work ends within the bound proceeds: the
+    /// generation is closed for good and the teardown may follow.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn reload_whose_work_ends_within_the_bound_proceeds() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let tmp = TempDir::new().unwrap();
+        let authority = crate::LiveConfigAuthority::new(test_config(&tmp));
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+        let end_the_turn = zeroclaw_spawn::spawn!(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            drop(turn);
+        });
+
+        let attempt = await_reload_that_can_proceed(
+            &authority,
+            RELOAD_TEST_BOUND,
+            std::future::pending::<Result<DaemonExit>>(),
+        )
+        .await;
+        end_the_turn.await.unwrap();
+
+        assert!(matches!(attempt, ReloadAttempt::Proceed), "{attempt:?}");
+        assert_eq!(
+            lifecycle.reserve_turn("alpha").err(),
+            Some(crate::live_config_authority::AgentAdmissionError::GenerationClosing),
+            "a reload that proceeds admits nothing more"
+        );
+        recv_log_event(&mut rx, RELOAD_PROCEEDS).await;
+    }
+
+    /// An aborted reload is not retried by the daemon. When the work that
+    /// outlived the bound ends later, nothing closes the generation and
+    /// nothing is taken down: only a new request can.
+    #[tokio::test]
+    async fn an_aborted_reload_is_not_retried_when_the_work_ends_later() {
+        let tmp = TempDir::new().unwrap();
+        let authority = crate::LiveConfigAuthority::new(test_config(&tmp));
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        // The work ends long after the bound, and long before the next signal.
+        let end_the_work = zeroclaw_spawn::spawn!(async move {
+            tokio::time::sleep(RELOAD_TEST_BOUND * 3).await;
+            drop(turn);
+        });
+        let next_signal = zeroclaw_spawn::spawn!(async move {
+            tokio::time::sleep(RELOAD_TEST_BOUND * 8).await;
+            signal_tx.send(()).ok();
+        });
+
+        let attempt = await_reload_that_can_proceed(&authority, RELOAD_TEST_BOUND, async move {
+            signal_rx.await.unwrap();
+            Ok(DaemonExit::Shutdown)
+        })
+        .await;
+        end_the_work.await.unwrap();
+        next_signal.await.unwrap();
+
+        assert!(
+            matches!(attempt, ReloadAttempt::Exit(Ok(DaemonExit::Shutdown))),
+            "{attempt:?}"
+        );
+        assert!(
+            lifecycle.reserve_turn("alpha").is_ok(),
+            "a reload the daemon had aborted is not taken when the work ends later"
+        );
+    }
+
+    /// A shutdown that arrives while the reload waits ends the wait at once:
+    /// the generation is not closed, and the shutdown is not held up.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn shutdown_during_the_reload_wait_ends_the_wait_at_once() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let tmp = TempDir::new().unwrap();
+        let authority = crate::LiveConfigAuthority::new(test_config(&tmp));
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+
+        let attempt = tokio::time::timeout(
+            Duration::from_secs(2),
+            await_reload_that_can_proceed(
+                &authority,
+                Duration::from_secs(30),
+                std::future::ready(Ok(DaemonExit::Shutdown)),
+            ),
+        )
+        .await
+        .expect("a signal already arrived is not held up by the bound");
+
+        assert!(
+            matches!(attempt, ReloadAttempt::Exit(Ok(DaemonExit::Shutdown))),
+            "{attempt:?}"
+        );
+        assert!(
+            lifecycle.reserve_turn("alpha").is_ok(),
+            "a generation that shuts down was not closed by a reload"
+        );
+        drop(turn);
+    }
+
+    /// A second request to reload that arrives while the first waits starts
+    /// the wait over: it is returned as the signal it is, and the generation
+    /// is still open for the attempt that follows.
+    #[tokio::test]
+    async fn a_reload_asked_again_while_the_first_waits_starts_the_wait_over() {
+        let tmp = TempDir::new().unwrap();
+        let authority = crate::LiveConfigAuthority::new(test_config(&tmp));
+        let lifecycle = authority.agent_lifecycle();
+        let _turn = lifecycle.reserve_turn("alpha").unwrap();
+
+        let attempt = await_reload_that_can_proceed(
+            &authority,
+            Duration::from_secs(30),
+            std::future::ready(Ok(DaemonExit::Reload)),
+        )
+        .await;
+
+        assert!(
+            matches!(attempt, ReloadAttempt::Exit(Ok(DaemonExit::Reload))),
+            "{attempt:?}"
+        );
+        assert!(
+            lifecycle.reserve_turn("alpha").is_ok(),
+            "a wait that was started over closes nothing"
+        );
+    }
+
+    /// The drain after the teardown waits for sessions parked on the ingress
+    /// it took down. That ingress is gone, and the generation was proven
+    /// idle before any of it was taken: a session still held then is one
+    /// nothing releases, and the reload is refused as the other refusals are.
+    #[test]
+    fn reload_is_refused_when_a_session_outlives_its_ingress() {
+        assert_eq!(
+            settle_reload_against_session_drain(Ok(DaemonExit::Reload), false).unwrap(),
+            DaemonExit::Shutdown,
+            "a reload must not hand over while a session of its generation is still held"
+        );
+        assert_eq!(
+            settle_reload_against_session_drain(Ok(DaemonExit::Reload), true).unwrap(),
+            DaemonExit::Reload
+        );
+        assert_eq!(
+            settle_reload_against_session_drain(Ok(DaemonExit::Shutdown), false).unwrap(),
+            DaemonExit::Shutdown,
+            "a shutdown is returned as it was"
+        );
+        assert_eq!(
+            settle_reload_against_session_drain(
+                Err(anyhow::Error::msg("socket startup failed")),
+                false
+            )
+            .unwrap_err()
+            .to_string(),
+            "socket startup failed"
+        );
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn supervised_channel_retry_reads_latest_published_config() {
@@ -3644,6 +4078,7 @@ mod tests {
             registry,
             false,
             false,
+            std::sync::Arc::new(GatewayListenerHandover::default()),
         ));
 
         assert_eq!(
@@ -4927,6 +5362,19 @@ mod tests {
         );
     }
 
+    /// Run the daemon's wait for its next signal on a reload channel the
+    /// test holds, as the daemon runs it.
+    fn spawn_exit_wait(
+        reload_rx: tokio::sync::watch::Receiver<bool>,
+        ephemeral: bool,
+        client_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<Result<DaemonExit>> {
+        zeroclaw_spawn::spawn!(async move {
+            let mut reload_rx = reload_rx;
+            wait_for_exit_signal(&mut reload_rx, ephemeral, client_count).await
+        })
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn sighup_does_not_shut_down_daemon() {
@@ -4935,7 +5383,7 @@ mod tests {
 
         let (_reload_tx, reload_rx) = tokio::sync::watch::channel(false);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let handle = zeroclaw_spawn::spawn!(wait_for_exit_signal(reload_rx, false, count));
+        let handle = spawn_exit_wait(reload_rx, false, count);
 
         // Give the signal handler time to register
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4959,7 +5407,7 @@ mod tests {
 
         let (reload_tx, reload_rx) = tokio::sync::watch::channel(false);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let handle = zeroclaw_spawn::spawn!(wait_for_exit_signal(reload_rx, false, count));
+        let handle = spawn_exit_wait(reload_rx, false, count);
         tokio::time::sleep(Duration::from_millis(50)).await;
         reload_tx.send(true).expect("send reload");
 
@@ -5026,6 +5474,7 @@ mod tests {
                     registry,
                     false,
                     false,
+                    std::sync::Arc::new(GatewayListenerHandover::default()),
                 ),
                 seen_rx.recv(),
             )
@@ -5099,6 +5548,7 @@ mod tests {
                 registry,
                 false,
                 false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
             ),
         )
         .await
@@ -5147,6 +5597,7 @@ mod tests {
                         registry,
                         false,
                         startup_feedback_enabled,
+                        std::sync::Arc::new(GatewayListenerHandover::default()),
                     ),
                     started_rx.recv(),
                 )
@@ -5222,7 +5673,15 @@ mod tests {
 
         let result = tokio::time::timeout(
             DAEMON_DEADLOCK_GUARD,
-            run(config, "127.0.0.1".to_string(), 0, registry, false, false),
+            run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                false,
+                false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            ),
         )
         .await
         .expect("daemon must not restart-loop an unbindable socket path");
@@ -5288,7 +5747,15 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(8),
-            run(config, "127.0.0.1".to_string(), 0, registry, true, true),
+            run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                true,
+                true,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            ),
         )
         .await
         .expect("daemon should remain supervised after a post-readiness socket error")
@@ -5396,29 +5863,29 @@ mod tests {
             registry,
             false,
             false,
+            std::sync::Arc::new(GatewayListenerHandover::default()),
         ));
         tokio::time::timeout(Duration::from_secs(5), reload_sent_rx)
             .await
             .unwrap()
             .unwrap();
         let sessions = sessions_rx.recv().await.unwrap();
-        // Exceed component shutdown's grace window while the detached write is held.
+        // The reload waits for the detached write, and takes nothing down
+        // while it waits: the sessions the socket serves are still there, and
+        // the generation still holds the process.
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut daemon)
                 .await
                 .is_err()
         );
-        assert!(sessions.upgrade().is_none(), "idle RPC registry must drain");
+        assert!(
+            sessions.upgrade().is_some(),
+            "a reload takes nothing down while the work it admitted still runs"
+        );
         assert!(!result_path.exists());
         assert!(matches!(
             ConfigOwnershipGuard::acquire(&config.data_dir),
             Err(ConfigOwnershipError::AlreadyOwned { .. })
-        ));
-        assert!(matches!(
-            stale_capability.admit("alpha"),
-            Err(AgentExecutionError::Admission(
-                AgentAdmissionError::GenerationClosing
-            ))
         ));
 
         release_tx.send(()).unwrap();
@@ -5430,6 +5897,10 @@ mod tests {
             .unwrap();
         assert_eq!(exit, DaemonExit::Reload);
         assert_eq!(tokio::fs::read(&result_path).await.unwrap(), b"finished");
+        assert!(
+            sessions.upgrade().is_none(),
+            "the RPC registry of the generation that reloaded is drained"
+        );
         // Continuous ownership across reload generations: the guard returns
         // from `run_with_authority` instead of being released, and the next
         // generation adopts it without an unlocked reacquire interval.
@@ -5518,7 +5989,15 @@ mod tests {
 
         let exit = timeout(
             Duration::from_secs(3),
-            run(config, "127.0.0.1".to_string(), 0, registry, false, false),
+            run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                false,
+                false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            ),
         )
         .await
         .expect("daemon should return after gateway-triggered reload")
@@ -5556,7 +6035,7 @@ mod tests {
 
         let (_reload_tx, reload_rx) = tokio::sync::watch::channel(false);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let handle = zeroclaw_spawn::spawn!(wait_for_exit_signal(reload_rx, true, count));
+        let handle = spawn_exit_wait(reload_rx, true, count);
 
         // No clients ever connect — should NOT shut down.
         let result = timeout(Duration::from_millis(500), handle).await;
@@ -5574,7 +6053,7 @@ mod tests {
         let (_reload_tx, reload_rx) = tokio::sync::watch::channel(false);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count2 = count.clone();
-        let handle = zeroclaw_spawn::spawn!(wait_for_exit_signal(reload_rx, true, count2));
+        let handle = spawn_exit_wait(reload_rx, true, count2);
 
         // Simulate client connect then disconnect.
         count.store(1, Ordering::Relaxed);
@@ -5598,7 +6077,7 @@ mod tests {
         let (_reload_tx, reload_rx) = tokio::sync::watch::channel(false);
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count2 = count.clone();
-        let mut handle = zeroclaw_spawn::spawn!(wait_for_exit_signal(reload_rx, true, count2));
+        let mut handle = spawn_exit_wait(reload_rx, true, count2);
 
         // Client connects, disconnects.
         count.store(1, Ordering::Relaxed);
@@ -7759,7 +8238,15 @@ mod tests {
         let started = Instant::now();
         let exit = timeout(
             Duration::from_secs(8),
-            run(config, "127.0.0.1".to_string(), 0, registry, false, false),
+            run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                false,
+                false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            ),
         )
         .await
         .expect("daemon should finish the reload inside the RPC connection drain budget")
@@ -7807,7 +8294,15 @@ mod tests {
         );
         // No gateway is registered: the daemon runs with the gateway disabled.
         let registry = DaemonRegistry::new();
-        let daemon = run(config, "127.0.0.1".to_string(), 0, registry, false, false);
+        let daemon = run(
+            config,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+            std::sync::Arc::new(GatewayListenerHandover::default()),
+        );
         tokio::pin!(daemon);
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -7978,7 +8473,15 @@ mod tests {
             }
 
             // Startup feedback off: no readiness reporter of the daemon's own.
-            let daemon = run(config, "127.0.0.1".to_string(), 0, registry, false, false);
+            let daemon = run(
+                config,
+                "127.0.0.1".to_string(),
+                0,
+                registry,
+                false,
+                false,
+                std::sync::Arc::new(GatewayListenerHandover::default()),
+            );
             tokio::pin!(daemon);
             let deadline = Instant::now() + Duration::from_secs(5);
             while received.load(Ordering::SeqCst) == 0 {
@@ -8043,7 +8546,15 @@ mod tests {
             ));
         }
 
-        let daemon = run(config, "127.0.0.1".to_string(), 0, registry, false, false);
+        let daemon = run(
+            config,
+            "127.0.0.1".to_string(),
+            0,
+            registry,
+            false,
+            false,
+            std::sync::Arc::new(GatewayListenerHandover::default()),
+        );
         tokio::pin!(daemon);
         let deadline = Instant::now() + Duration::from_secs(5);
         let live = loop {

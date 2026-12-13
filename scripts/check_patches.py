@@ -212,6 +212,26 @@ PROBE_REGISTRY: dict = {
         "pattern": r"Config::check_for_reload_in",
         "min_count": 1,
     },
+    # The bound on a reload's drain (RELOAD-DRAIN-BOUND): the daemon takes a
+    # reload only after the work admitted into the generation has ended, and
+    # gives up within a bound. The probe pins the attempt in the daemon's
+    # exit (the call that hands the bound): a rebase that drops it brings
+    # back a reload that closes its listener and then waits without end.
+    "reload-drain-bound": {
+        "glob": "crates/zeroclaw-runtime/src/daemon/mod.rs",
+        "pattern": r"&live_config_authority,\s+RELOAD_DRAIN_BOUND",
+        "min_count": 1,
+    },
+    # The listener a reload hands over (RELOAD-LISTENER-HANDOVER): the
+    # instance that stops for a reload keeps its listener bound for its
+    # successor, and the successor takes it instead of binding. The probe
+    # pins both ends in the gateway: a rebase that drops either brings back
+    # a reload that refuses connections while the next instance boots.
+    "reload-listener-handover": {
+        "glob": "crates/zeroclaw-gateway/src/lib.rs",
+        "pattern": r"handover\.take_for\(addr\)|handover\.park\(listener\)",
+        "min_count": 2,
+    },
 }
 
 # The mechanism's own surfaces — a commit touching ONLY these files is exempt

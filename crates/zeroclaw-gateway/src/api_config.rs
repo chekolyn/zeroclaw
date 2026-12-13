@@ -429,6 +429,15 @@ fn channel_generation_projection(config: &zeroclaw_config::schema::Config) -> se
     })
 }
 
+/// Ask the daemon to reload after a change to the channel configuration
+/// made through the config API of this gateway.
+///
+/// The gateway is not told to stop here. The daemon stops it itself once it
+/// has taken the reload, so a reload the daemon aborts — because the work it
+/// admitted outlives its bound — finds this gateway still serving. Who asked
+/// is written at WARNING with the surface that asked; this path runs as a
+/// retained job after the request that caused it, and has no caller address
+/// in reach.
 fn schedule_channel_generation_reload(
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
     controls: zeroclaw_runtime::daemon::GatewayReloadControls,
@@ -436,7 +445,15 @@ fn schedule_channel_generation_reload(
     zeroclaw_spawn::spawn!(async move {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         pending_reload.store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = controls.shutdown_tx.send(true);
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "surface": "gateway-config",
+                })
+            ),
+            "admin reload requested"
+        );
         let _ = controls.send(true);
     });
 }
@@ -6931,6 +6948,34 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "Bearer test-api-key-123"
+        );
+    }
+
+    /// A change to the channel configuration asks the daemon to reload and
+    /// does not stop the gateway: the daemon stops it itself once it has
+    /// taken the reload, so a reload the daemon aborts finds it serving.
+    #[tokio::test]
+    async fn a_channel_generation_change_asks_the_daemon_without_stopping_the_gateway() {
+        let pending_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
+        let controls =
+            zeroclaw_runtime::daemon::GatewayReloadControls::standalone(shutdown_tx, reload_tx);
+
+        schedule_channel_generation_reload(std::sync::Arc::clone(&pending_reload), controls);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), reload_rx.changed())
+            .await
+            .expect("the change asks the daemon to reload")
+            .expect("the reload channel lives until it is signalled");
+        assert!(*reload_rx.borrow_and_update());
+        assert!(
+            !pending_reload.load(std::sync::atomic::Ordering::Relaxed),
+            "the pending flag is cleared before the new instance starts"
+        );
+        assert!(
+            !*shutdown_rx.borrow(),
+            "the change does not stop the gateway: the daemon decides that"
         );
     }
 }
