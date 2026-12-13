@@ -309,6 +309,52 @@ impl LiveConfigAuthority {
     pub fn take_process_ownership(&self) -> Option<ConfigOwnershipGuard> {
         self.agent_lifecycle.take_ownership()
     }
+
+    /// Wait, for at most `bound`, for the work admitted into this generation
+    /// to finish, and close the generation the instant nothing runs. A reload
+    /// calls this before it takes anything down.
+    ///
+    /// Admission stays open while it waits: work asked for meanwhile is
+    /// admitted, and the wait goes on. When the bound is spent the generation
+    /// is exactly as it was, and the error names what was still running. A
+    /// session that is published and not in a turn does not hold the wait
+    /// back: it is parked, and stops with the ingress that owns it.
+    pub async fn drain_running_work_for_reload(
+        &self,
+        bound: std::time::Duration,
+    ) -> Result<(), ReloadDrainPending> {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let notified = self.agent_lifecycle.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .agent_lifecycle
+                .close_generation_when_no_work_is_running()
+            {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(ReloadDrainPending {
+                    waited: bound,
+                    pending_aliases: self.agent_lifecycle.running_work_aliases(),
+                    active_config_writes: self.agent_lifecycle.active_config_write_count(),
+                });
+            }
+        }
+    }
+}
+
+/// What met a reload when its wait for the work of the generation was spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadDrainPending {
+    /// How long the reload waited.
+    pub waited: std::time::Duration,
+    /// The aliases with a turn, a session under construction or a destructive
+    /// change still running, sorted.
+    pub pending_aliases: Vec<String>,
+    /// The config writes still in flight.
+    pub active_config_writes: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -946,6 +992,14 @@ struct AliasLifecycleState {
 }
 
 impl AliasLifecycleState {
+    /// Whether work admitted for this alias is running: a session under
+    /// construction, a turn in flight, or a destructive change under way. A
+    /// published session that is not in a turn is parked, not running: it
+    /// stops with the ingress that owns it.
+    fn has_running_work(&self) -> bool {
+        self.reservations > 0 || self.active_turns > 0 || self.deleting
+    }
+
     fn is_idle(&self) -> bool {
         self.reservations == 0
             && self.live_sessions == 0
@@ -1267,17 +1321,49 @@ impl AgentLifecycleCoordinator {
         Self::delete_blocker_locked(&self.state.lock(), alias)
     }
 
-    fn pending_work_aliases(&self) -> Vec<String> {
+    fn aliases_where(&self, holds: impl Fn(&AliasLifecycleState) -> bool) -> Vec<String> {
         let mut aliases: Vec<_> = self
             .state
             .lock()
             .aliases
             .iter()
-            .filter(|(_, lifecycle)| !lifecycle.is_idle())
+            .filter(|(_, lifecycle)| holds(lifecycle))
             .map(|(alias, _)| alias.clone())
             .collect();
         aliases.sort();
         aliases
+    }
+
+    fn pending_work_aliases(&self) -> Vec<String> {
+        self.aliases_where(|lifecycle| !lifecycle.is_idle())
+    }
+
+    /// The aliases with work still running, sorted.
+    fn running_work_aliases(&self) -> Vec<String> {
+        self.aliases_where(AliasLifecycleState::has_running_work)
+    }
+
+    /// Close this generation, only if nothing admitted into it is running:
+    /// no session under construction, no turn, no destructive change and no
+    /// config write. The check and the close are one step under the lock, so
+    /// nothing is admitted between them, and whatever holds a lease from then
+    /// on was already held. A published session that is not in a turn does
+    /// not hold the close back: it is parked, and the drain after the ingress
+    /// is gone waits for it as before.
+    ///
+    /// Returns `false`, and closes nothing, while such work is running.
+    pub fn close_generation_when_no_work_is_running(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.active_config_writes > 0
+            || state
+                .aliases
+                .values()
+                .any(AliasLifecycleState::has_running_work)
+        {
+            return false;
+        }
+        state.closing = true;
+        true
     }
 
     pub(crate) fn active_config_write_count(&self) -> usize {
@@ -3065,5 +3151,195 @@ mod tests {
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         std::fs::write(&db_path, b"not a database").unwrap();
         assert!(LiveConfigAuthority::new_owned(owned_config(other.path())).is_ok());
+    }
+
+    // ── The bound on a reload's drain ─────────────────────────────────
+
+    const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// The generation closes the instant nothing admitted into it runs, and
+    /// admits nothing from then on: the teardown that follows cannot meet
+    /// work it did not see.
+    #[tokio::test]
+    async fn reload_drain_closes_the_generation_once_the_running_turn_ends() {
+        let authority = LiveConfigAuthority::new(Config::default());
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+        // While the turn runs, a shorter wait is spent and the generation
+        // stays open: the drain waits for the turn, not merely for time.
+        assert!(
+            authority
+                .drain_running_work_for_reload(std::time::Duration::from_millis(50))
+                .await
+                .is_err(),
+            "a running turn is waited for"
+        );
+        let releaser = spawn_agent_lifecycle_job(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            drop(turn);
+        });
+
+        tokio::time::timeout(
+            DRAIN_BOUND,
+            authority.drain_running_work_for_reload(DRAIN_BOUND),
+        )
+        .await
+        .expect("the turn ends inside the bound")
+        .expect("the generation drains once its turn ended");
+        releaser.await.unwrap();
+
+        assert_eq!(
+            lifecycle.reserve_turn("alpha").err(),
+            Some(AgentAdmissionError::GenerationClosing),
+            "nothing is admitted into a generation a reload is taking down"
+        );
+    }
+
+    /// A turn that outlives the bound: the drain gives up, names what is
+    /// still running, and the generation is exactly as it was — admission
+    /// never closed, so the turn and the work asked after it go on.
+    #[tokio::test]
+    async fn reload_drain_gives_up_with_admission_still_open() {
+        let authority = LiveConfigAuthority::new(Config::default());
+        let lifecycle = authority.agent_lifecycle();
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+
+        let pending = authority
+            .drain_running_work_for_reload(DRAIN_BOUND)
+            .await
+            .expect_err("a turn that outlives the bound keeps the generation open");
+
+        assert_eq!(pending.pending_aliases, ["alpha".to_string()]);
+        assert_eq!(pending.active_config_writes, 0);
+        assert_eq!(pending.waited, DRAIN_BOUND);
+        assert!(
+            lifecycle.reserve_turn("alpha").is_ok(),
+            "an aborted reload refuses no work"
+        );
+        assert!(
+            lifecycle.reserve_admission("beta").is_ok(),
+            "an aborted reload refuses no session"
+        );
+
+        drop(turn);
+        tokio::time::timeout(
+            DRAIN_BOUND,
+            authority.drain_running_work_for_reload(DRAIN_BOUND),
+        )
+        .await
+        .expect("nothing runs, so the next drain closes at once")
+        .expect("the generation drains once its turn ended");
+    }
+
+    /// A session that is published and not in a turn is parked, not running:
+    /// it stops with the ingress that owns it, as it always did, and does
+    /// not hold a reload back.
+    #[tokio::test]
+    async fn reload_drain_does_not_wait_for_a_parked_session() {
+        let authority = LiveConfigAuthority::new(Config::default());
+        let lifecycle = authority.agent_lifecycle();
+        let _parked = lifecycle
+            .reserve_admission("chatter")
+            .unwrap()
+            .publish()
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            authority.drain_running_work_for_reload(DRAIN_BOUND),
+        )
+        .await
+        .expect("a parked session does not hold the drain")
+        .expect("the generation drains");
+    }
+
+    /// A config write in flight is running work too.
+    #[tokio::test]
+    async fn reload_drain_waits_for_a_config_write_in_flight() {
+        let authority = LiveConfigAuthority::new(Config::default());
+        let _write = authority.agent_lifecycle().reserve_config_write().unwrap();
+
+        let pending = authority
+            .drain_running_work_for_reload(DRAIN_BOUND)
+            .await
+            .expect_err("a config write in flight keeps the generation open");
+
+        assert!(pending.pending_aliases.is_empty());
+        assert_eq!(pending.active_config_writes, 1);
+    }
+
+    /// The aliases still running are named, sorted.
+    #[tokio::test]
+    async fn reload_drain_names_every_alias_still_running() {
+        let authority = LiveConfigAuthority::new(Config::default());
+        let lifecycle = authority.agent_lifecycle();
+        let _worker = lifecycle.reserve_turn("worker").unwrap();
+        let _alpha = lifecycle.reserve_turn("alpha").unwrap();
+        let _construction = lifecycle.reserve_admission("builder").unwrap();
+
+        let pending = authority
+            .drain_running_work_for_reload(DRAIN_BOUND)
+            .await
+            .expect_err("three aliases still run");
+
+        assert_eq!(
+            pending.pending_aliases,
+            [
+                "alpha".to_string(),
+                "builder".to_string(),
+                "worker".to_string()
+            ]
+        );
+    }
+
+    /// The close and the check are one step: what is running at the moment
+    /// of the check holds the generation open, and what is only parked
+    /// does not.
+    #[test]
+    fn generation_closes_only_while_nothing_admitted_is_running() {
+        let lifecycle = AgentLifecycleCoordinator::default();
+        let _parked = lifecycle
+            .reserve_admission("chatter")
+            .unwrap()
+            .publish()
+            .unwrap();
+
+        let turn = lifecycle.reserve_turn("alpha").unwrap();
+        assert!(
+            !lifecycle.close_generation_when_no_work_is_running(),
+            "a running turn holds the generation open"
+        );
+        drop(turn);
+
+        let construction = lifecycle.reserve_admission("builder").unwrap();
+        assert!(
+            !lifecycle.close_generation_when_no_work_is_running(),
+            "a session under construction holds the generation open"
+        );
+        drop(construction);
+
+        let deletion = lifecycle.begin_delete("gone").unwrap();
+        assert!(
+            !lifecycle.close_generation_when_no_work_is_running(),
+            "a destructive change holds the generation open"
+        );
+        drop(deletion);
+
+        let write = lifecycle.reserve_config_write().unwrap();
+        assert!(
+            !lifecycle.close_generation_when_no_work_is_running(),
+            "a config write holds the generation open"
+        );
+        drop(write);
+
+        assert!(
+            lifecycle.close_generation_when_no_work_is_running(),
+            "a parked session alone does not hold the generation open"
+        );
+        assert_eq!(
+            lifecycle.reserve_turn("alpha").err(),
+            Some(AgentAdmissionError::GenerationClosing)
+        );
+        assert_eq!(lifecycle.running_work_aliases(), Vec::<String>::new());
     }
 }

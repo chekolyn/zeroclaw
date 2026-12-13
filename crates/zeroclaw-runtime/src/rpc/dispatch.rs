@@ -7,8 +7,6 @@ use super::turn::{TurnAttribution, TurnOutcome};
 use super::types::*;
 
 const RPC_RELOAD_REPLY_FLUSH_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-const RPC_RELOAD_GATEWAY_SHUTDOWN_DELAY: std::time::Duration =
-    std::time::Duration::from_millis(200);
 const PROBE_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 use crate::agent::agent::TurnEvent;
 use crate::sop::SopGraphExt;
@@ -766,7 +764,7 @@ fn config_commit_admission_error(
 /// config commit) and the dispatcher share one implementation.
 fn schedule_daemon_reload_from_parts(
     reload_tx: Option<tokio::sync::watch::Sender<bool>>,
-    gateway_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    caller: String,
     surface: &'static str,
 ) -> bool {
     let Some(reload_tx) = reload_tx else {
@@ -774,18 +772,17 @@ fn schedule_daemon_reload_from_parts(
     };
     zeroclaw_spawn::spawn!(async move {
         tokio::time::sleep(RPC_RELOAD_REPLY_FLUSH_DELAY).await;
-        if let Some(gateway_shutdown_tx) = gateway_shutdown_tx {
-            let _ = gateway_shutdown_tx.send(true);
-            tokio::time::sleep(RPC_RELOAD_GATEWAY_SHUTDOWN_DELAY).await;
-        }
-        let _ = reload_tx.send(true);
+        // Who asked is written at WARNING with the caller's peer label and
+        // the surface that asked. The gateway is not told to stop here: the
+        // daemon stops it itself once it has taken the reload, so a reload
+        // the daemon aborts leaves the gateway serving.
         ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
-                .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                .with_attrs(::serde_json::json!({ "surface": surface })),
-            "daemon reload dispatched"
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({ "caller": caller, "surface": surface })),
+            "daemon reload requested"
         );
+        let _ = reload_tx.send(true);
     });
     true
 }
@@ -798,7 +795,7 @@ async fn drain_channel_generation_without_dispatcher(
     sessions: Arc<crate::rpc::session::SessionStore>,
     prepared: Option<PreparedChannelGenerationMutation>,
     reload_tx: Option<tokio::sync::watch::Sender<bool>>,
-    gateway_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    caller: String,
 ) {
     let Some(prepared) = prepared else {
         return;
@@ -823,7 +820,7 @@ async fn drain_channel_generation_without_dispatcher(
         );
     }
     drain_wait.wait().await;
-    schedule_daemon_reload_from_parts(reload_tx, gateway_shutdown_tx, "config-channel-generation");
+    schedule_daemon_reload_from_parts(reload_tx, caller, "config-channel-generation");
 }
 
 /// Refresh live channel handles for sessions bound to `agent_alias`
@@ -3098,7 +3095,7 @@ impl RpcDispatcher {
         let ctx = Arc::clone(&self.ctx);
         let sessions = Arc::clone(&ctx.sessions);
         let reload_tx = self.ctx.reload_tx.clone();
-        let gateway_shutdown_tx = self.ctx.gateway_shutdown_tx.clone();
+        let caller = self.peer_label.clone();
         let task = crate::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
             // `commit` is owned by this task: serialization and drain
             // accounting live until the effects below finish.
@@ -3127,7 +3124,7 @@ impl RpcDispatcher {
                     Arc::clone(&sessions),
                     effects.channel_generation,
                     reload_tx,
-                    gateway_shutdown_tx,
+                    caller,
                 )
                 .await;
                 if let Some((config_path, annotations)) = effects.comments
@@ -10720,7 +10717,7 @@ impl RpcDispatcher {
     fn schedule_daemon_reload(&self, surface: &'static str) -> bool {
         schedule_daemon_reload_from_parts(
             self.ctx.reload_tx.clone(),
-            self.ctx.gateway_shutdown_tx.clone(),
+            self.peer_label.clone(),
             surface,
         )
     }
@@ -11261,7 +11258,7 @@ impl RpcDispatcher {
                 let cleanup_sessions = Arc::clone(&self.ctx.sessions);
                 let cleanup_auth = Arc::clone(&self.ctx.auth);
                 let cleanup_reload_tx = self.ctx.reload_tx.clone();
-                let cleanup_gateway_shutdown_tx = self.ctx.gateway_shutdown_tx.clone();
+                let cleanup_caller = self.peer_label.clone();
                 let from = req.from.clone();
                 let to = req.to.clone();
                 let memory = self.ctx.memory.clone();
@@ -11308,7 +11305,7 @@ impl RpcDispatcher {
                             cleanup_sessions,
                             channel_generation_revocation,
                             cleanup_reload_tx,
-                            cleanup_gateway_shutdown_tx,
+                            cleanup_caller,
                         )
                         .await;
                         // Release the commit's serialization (writer guard
@@ -11557,7 +11554,7 @@ impl RpcDispatcher {
         let cleanup_alias = alias.clone();
         let cleanup_sessions = Arc::clone(&self.ctx.sessions);
         let cleanup_reload_tx = self.ctx.reload_tx.clone();
-        let cleanup_gateway_shutdown_tx = self.ctx.gateway_shutdown_tx.clone();
+        let cleanup_caller = self.peer_label.clone();
         // Spawn the retained transaction BEFORE the first persistence await.
         // Config persistence becomes externally visible when config.toml is
         // atomically renamed, before `save_dirty` returns, so the config
@@ -11595,7 +11592,7 @@ impl RpcDispatcher {
                     cleanup_sessions,
                     channel_generation_revocation,
                     cleanup_reload_tx,
-                    cleanup_gateway_shutdown_tx,
+                    cleanup_caller,
                 )
                 .await;
                 // Release the commit's serialization (writer guard and
@@ -31667,13 +31664,24 @@ mod tests {
         assert_eq!(Method::DoctorRun.wire_name(), "doctor/run");
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn config_reload_shuts_down_gateway_before_daemon_reload() {
+    async fn config_reload_asks_the_daemon_without_stopping_the_gateway() {
+        // The request asks the daemon to reload and leaves the gateway
+        // alone: the daemon stops the gateway itself, once it has taken the
+        // reload. A reload the daemon aborts then leaves the gateway serving.
+        // The record of the request names the caller and the surface.
         use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
 
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let (gateway_shutdown_tx, mut gateway_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (gateway_shutdown_tx, gateway_shutdown_rx) = tokio::sync::watch::channel(false);
         let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
         let ctx = RpcContext::minimal_with_reload_controls(
             zeroclaw_config::schema::Config::default(),
@@ -31690,24 +31698,29 @@ mod tests {
             "config/reload should accept reload-capable contexts"
         );
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            gateway_shutdown_rx.changed(),
-        )
-        .await
-        .expect("gateway shutdown must be signalled before daemon reload")
-        .expect("gateway shutdown sender should stay alive");
-        assert!(*gateway_shutdown_rx.borrow_and_update());
-        assert!(
-            !*reload_rx.borrow(),
-            "daemon reload must wait until the gateway listener has been asked to shut down"
-        );
-
         tokio::time::timeout(std::time::Duration::from_secs(1), reload_rx.changed())
             .await
-            .expect("daemon reload should follow gateway shutdown")
+            .expect("config/reload should ask the daemon to reload")
             .expect("reload sender should stay alive");
         assert!(*reload_rx.borrow_and_update());
+        assert!(
+            !*gateway_shutdown_rx.borrow(),
+            "the request does not stop the gateway: the daemon decides that"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut record = None;
+        while let Ok(Ok(value)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if value["message"] == "daemon reload requested"
+                && value["attributes"]["caller"] == "test-peer-reload:pid=1"
+            {
+                record = Some(value);
+                break;
+            }
+        }
+        let record = record.expect("the record of the request names the caller");
+        assert_eq!(record["severity_text"], "WARN");
+        assert_eq!(record["attributes"]["surface"], "config");
     }
 
     fn quickstart_apply_test_submission() -> zeroclaw_config::presets::BuilderSubmission {
@@ -31740,7 +31753,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quickstart_apply_shuts_down_gateway_before_daemon_reload() {
+    async fn quickstart_apply_asks_the_daemon_without_stopping_the_gateway() {
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -31753,7 +31766,7 @@ mod tests {
 
         let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
         let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
-        let (gateway_shutdown_tx, mut gateway_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (gateway_shutdown_tx, gateway_shutdown_rx) = tokio::sync::watch::channel(false);
         let (reload_tx, mut reload_rx) = tokio::sync::watch::channel(false);
         let ctx = RpcContext::minimal_with_reload_controls(
             config,
@@ -31780,24 +31793,15 @@ mod tests {
         );
         assert_eq!(result["daemon_restarted"], true);
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            gateway_shutdown_rx.changed(),
-        )
-        .await
-        .expect("quickstart/apply must signal gateway shutdown before daemon reload")
-        .expect("gateway shutdown sender should stay alive");
-        assert!(*gateway_shutdown_rx.borrow_and_update());
-        assert!(
-            !*reload_rx.borrow(),
-            "quickstart/apply daemon reload must wait until the gateway listener has been asked to shut down"
-        );
-
         tokio::time::timeout(std::time::Duration::from_secs(1), reload_rx.changed())
             .await
-            .expect("quickstart/apply daemon reload should follow gateway shutdown")
+            .expect("quickstart/apply should ask the daemon to reload")
             .expect("reload sender should stay alive");
         assert!(*reload_rx.borrow_and_update());
+        assert!(
+            !*gateway_shutdown_rx.borrow(),
+            "the request does not stop the gateway: the daemon decides that"
+        );
     }
 
     #[test]

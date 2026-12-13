@@ -10746,6 +10746,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // engine never re-runs it (the reload teardown owns those runs'
             // settle semantics).
             let mut sop_resume_leg_pending = true;
+            // The gateway's listener passes from a generation to the one that
+            // replaces it on a reload, so a reload never refuses a connection.
+            let gateway_listener_handover =
+                std::sync::Arc::new(daemon::GatewayListenerHandover::default());
             loop {
                 if startup_feedback_enabled && daemon::stderr_is_interactive_foreground() {
                     let mut stderr = std::io::stderr().lock();
@@ -11594,6 +11598,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     registry,
                     ephemeral,
                     startup_feedback_enabled,
+                    std::sync::Arc::clone(&gateway_listener_handover),
                 ))
                 .await;
                 // Before the loop re-reads config and builds a fresh SOP
