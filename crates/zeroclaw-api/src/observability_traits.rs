@@ -328,6 +328,21 @@ pub enum ObserverMetric {
     ActiveSessions(u64),
     /// Current depth of the inbound message queue.
     QueueDepth(u64),
+    /// A session-queue turn wait timed out (`SESSION_QUEUE_TIMEOUT`).
+    SessionQueueTimeouts(u64),
+    /// A session-queue admission was rejected pre-wait (`SESSION_QUEUE_FULL`).
+    SessionQueueFull(u64),
+    /// A mid-turn steering message was refused. `code` is the refusal code
+    /// (`STEERING_QUEUE_FULL` / `STEERING_CLOSED`); `key_class` is the
+    /// bounded session-key class — `gw` for keys carrying the gateway `gw_`
+    /// prefix, `other` otherwise. The raw session key never becomes a label.
+    SteeringRefusals {
+        code: &'static str,
+        key_class: &'static str,
+    },
+    /// The WebSocket chat upgrade handshake duration, from the request
+    /// entering the handler to the socket being established.
+    WsUpgradeDuration(Duration),
 }
 
 /// Core observability trait for recording agent runtime telemetry.

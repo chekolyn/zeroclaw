@@ -7954,6 +7954,11 @@ impl Default for PeripheralBoardConfig {
 /// this bound keeps timer construction portable across supported targets.
 pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
 
+/// Upper bound for `[gateway] steering_queue_depth`. The queue buffers
+/// in-flight steering `SteeringInput`s for one running turn; this keeps a
+/// mistyped config from allocating an unbounded per-turn channel.
+pub const GATEWAY_STEERING_QUEUE_DEPTH_MAX: usize = 4_096;
+
 /// Gateway server configuration (`[gateway]` section).
 ///
 /// Controls the HTTP gateway for webhook and pairing endpoints.
@@ -8052,6 +8057,15 @@ pub struct GatewayConfig {
     #[serde(default = "default_gateway_websocket_ping_interval_secs")]
     pub websocket_ping_interval_secs: u64,
 
+    /// Depth of the per-turn steering queue for WebSocket chat sessions
+    /// (`STEERING_QUEUE_FULL` when exceeded). One running turn holds up to
+    /// this many queued steering messages while its agent is busy. The value
+    /// is read when each turn starts. Range:
+    /// `1..=GATEWAY_STEERING_QUEUE_DEPTH_MAX`. Default: 128 (raised from the
+    /// pre-config hardcoded cap of 32; spec #2984 S2).
+    #[serde(default = "default_gateway_steering_queue_depth")]
+    pub steering_queue_depth: usize,
+
     /// Pairing-code generation policy (`[gateway.pairing_code]`). The one
     /// source of truth for the length and character family of every code
     /// the gateway issues.
@@ -8126,6 +8140,12 @@ fn default_gateway_websocket_ping_interval_secs() -> u64 {
     30
 }
 
+/// Spec #2984 S2: the WS steering cap becomes config, default raised from
+/// the pre-config hardcoded 32 to 128.
+fn default_gateway_steering_queue_depth() -> usize {
+    128
+}
+
 fn default_gateway_host() -> String {
     "127.0.0.1".into()
 }
@@ -8186,6 +8206,7 @@ impl Default for GatewayConfig {
             session_persistence: true,
             session_ttl_hours: 0,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
+            steering_queue_depth: default_gateway_steering_queue_depth(),
             pairing_code: PairingCodePolicy::default(),
             pairing_dashboard: PairingDashboardConfig::default(),
             dashboard_sign_in: DashboardSignInConfig::default(),
@@ -14491,7 +14512,6 @@ impl RiskProfileConfig {
     /// the list in sync when a table arm is added.
     const ARG_DENY_EXEMPTION_KEYS_HINT: &str =
         "cargo, find, git, node, npm, pip, pip3, python, python3";
-
 }
 
 fn parse_sandbox_backend(name: &str) -> SandboxBackend {
@@ -24071,8 +24091,7 @@ impl Config {
         // land immediately. Idempotent.
         let install_root = config.install_root_dir();
         for alias in config.skill_bundles.keys().cloned().collect::<Vec<_>>() {
-            if let Ok(dir) =
-                crate::skill_bundles::resolve_directory(&config, &install_root, &alias)
+            if let Ok(dir) = crate::skill_bundles::resolve_directory(&config, &install_root, &alias)
                 && let Err(e) = std::fs::create_dir_all(&dir)
             {
                 ::zeroclaw_log::record!(
@@ -24088,8 +24107,7 @@ impl Config {
         }
 
         let store = crate::secrets::SecretStore::new(zeroclaw_dir, config.secrets.encrypt);
-        config.onepassword_reference_snapshots =
-            collect_onepassword_reference_snapshots(&config);
+        config.onepassword_reference_snapshots = collect_onepassword_reference_snapshots(&config);
         // Decrypt all #[secret]-annotated fields via Configurable derive
         let decrypted = tokio::task::spawn_blocking(move || {
             config.decrypt_secrets(&store)?;
@@ -25236,6 +25254,16 @@ impl Config {
                 InvalidNumericRange,
                 path,
                 "{path} = {websocket_ping_interval_secs} is out of range; must be 0..={GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS}"
+            );
+        }
+
+        let steering_queue_depth = self.gateway.steering_queue_depth;
+        if steering_queue_depth == 0 || steering_queue_depth > GATEWAY_STEERING_QUEUE_DEPTH_MAX {
+            let path = "gateway.steering_queue_depth";
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} = {steering_queue_depth} is out of range; must be 1..={GATEWAY_STEERING_QUEUE_DEPTH_MAX}"
             );
         }
 
@@ -33614,6 +33642,77 @@ enabled = true
             .expect("WebSocket ping interval upper bound must validate");
     }
 
+    // ── S2 (spec #2984): the steering cap becomes config ─────────────
+
+    #[test]
+    async fn gateway_steering_queue_depth_defaults_to_128() {
+        let config = Config::default();
+        assert_eq!(
+            config.gateway.steering_queue_depth, 128,
+            "the shipped default raises the hardcoded cap 32 → 128"
+        );
+    }
+
+    #[test]
+    async fn gateway_steering_queue_depth_round_trips_through_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [gateway]
+            steering_queue_depth = 96
+            "#,
+        )
+        .expect("steering_queue_depth should parse from [gateway]");
+        assert_eq!(config.gateway.steering_queue_depth, 96);
+
+        let serialized = toml::to_string(&config.gateway).expect("gateway serializes");
+        let reparsed: GatewayConfig =
+            toml::from_str(&serialized).expect("serialized gateway reparses");
+        assert_eq!(
+            reparsed.steering_queue_depth, 96,
+            "the value survives the round trip"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_steering_queue_depth_zero() {
+        let mut config = Config::default();
+        config.gateway.steering_queue_depth = 0;
+
+        let err = config
+            .validate()
+            .expect_err("a zero steering depth would reject every steering message");
+
+        assert!(
+            err.to_string().contains("gateway.steering_queue_depth"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_steering_queue_depth_above_upper_bound() {
+        let mut config = Config::default();
+        config.gateway.steering_queue_depth = GATEWAY_STEERING_QUEUE_DEPTH_MAX + 1;
+
+        let err = config
+            .validate()
+            .expect_err("an oversized steering depth is unbounded per-turn memory");
+
+        assert!(
+            err.to_string().contains("gateway.steering_queue_depth"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_accepts_steering_queue_depth_upper_bound() {
+        let mut config = Config::default();
+        config.gateway.steering_queue_depth = GATEWAY_STEERING_QUEUE_DEPTH_MAX;
+
+        config
+            .validate()
+            .expect("steering depth upper bound must validate");
+    }
+
     // ── Pairing-code policy ──────────────────────────
 
     /// The shipped default is the strong policy, not the six-digit code.
@@ -36064,12 +36163,10 @@ tools = ["search_dashboards"]
 "#,
         );
         let profile = with_entry.risk_profiles.get("full_autonomy").unwrap();
-        let keys = profile
-            .get_map_keys("risk_profile.mcp_servers")
-            .expect(
-                "mcp_servers must register as a nested map-key section, not a scalar \
+        let keys = profile.get_map_keys("risk_profile.mcp_servers").expect(
+            "mcp_servers must register as a nested map-key section, not a scalar \
                  (the #[nested] attribute is load-bearing)",
-            );
+        );
         assert!(
             keys.iter().any(|k| k == "grafana"),
             "the parsed server entry must surface as a map key, got: {keys:?}"
@@ -39178,6 +39275,7 @@ allowed_numbers = ["+1", "+2"]
             session_persistence: true,
             session_ttl_hours: 0,
             websocket_ping_interval_secs: 30,
+            steering_queue_depth: default_gateway_steering_queue_depth(),
             pairing_code: PairingCodePolicy::default(),
             pairing_dashboard: PairingDashboardConfig::default(),
             dashboard_sign_in: DashboardSignInConfig::default(),

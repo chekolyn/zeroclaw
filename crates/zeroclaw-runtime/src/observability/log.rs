@@ -263,6 +263,39 @@ impl Observer for LogObserver {
                     "metric.queue_depth"
                 );
             }
+            ObserverMetric::SessionQueueTimeouts(n) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"count": n})),
+                    "metric.session_queue_timeouts"
+                );
+            }
+            ObserverMetric::SessionQueueFull(n) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"count": n})),
+                    "metric.session_queue_full"
+                );
+            }
+            ObserverMetric::SteeringRefusals { code, key_class } => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"code": code, "key_class": key_class})),
+                    "metric.steering_refusals"
+                );
+            }
+            ObserverMetric::WsUpgradeDuration(d) => {
+                let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({"upgrade_ms": ms})),
+                    "metric.ws_upgrade_duration"
+                );
+            }
         }
     }
 
