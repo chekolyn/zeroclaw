@@ -68,6 +68,10 @@ pub struct OtelObserver {
     memory_audit_count: Counter<u64>,
     rag_retrieve_count: Counter<u64>,
     rag_retrieve_duration: Histogram<f64>,
+    session_queue_timeouts: Counter<u64>,
+    session_queue_full: Counter<u64>,
+    steering_refusals: Counter<u64>,
+    ws_upgrade_duration: Histogram<f64>,
 
     // Turn span tracking for parent/child correlation
     active_agent_spans: Mutex<HashMap<String, ActiveAgentSpan>>,
@@ -221,8 +225,14 @@ fn build_pipeline(
 /// distribution (2026-11-21), and a decision was nearly taken on those
 /// numbers. These boundaries resolve the range that matters (10 ms – 8 s, the
 /// recall soft budget).
-const MEMORY_DURATION_BUCKETS_S: [f64; 11] = [
-    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0,
+const MEMORY_DURATION_BUCKETS_S: [f64; 11] =
+    [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0];
+
+/// WebSocket chat upgrade handshake buckets (seconds). Fine resolution across
+/// the stall band the Phase-1 diagnosis measured (7-18 s upgrades the client
+/// experienced as dead air), plus the fast band a healthy handshake occupies.
+const WS_UPGRADE_DURATION_BUCKETS_S: [f64; 12] = [
+    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0,
 ];
 
 impl OtelObserver {
@@ -343,6 +353,30 @@ impl OtelObserver {
             .with_unit("s")
             .build();
 
+        let session_queue_timeouts = meter
+            .u64_counter("zeroclaw.session_queue.timeouts")
+            .with_description("Session-queue turn waits that timed out")
+            .build();
+
+        let session_queue_full = meter
+            .u64_counter("zeroclaw.session_queue.full")
+            .with_description("Session-queue admissions rejected pre-wait")
+            .build();
+
+        let steering_refusals = meter
+            .u64_counter("zeroclaw.steering.refusals")
+            .with_description(
+                "Mid-turn steering messages refused, by refusal code and session-key class",
+            )
+            .build();
+
+        let ws_upgrade_duration = meter
+            .f64_histogram("zeroclaw.ws.upgrade.duration")
+            .with_description("WebSocket chat upgrade handshake duration in seconds")
+            .with_unit("s")
+            .with_boundaries(WS_UPGRADE_DURATION_BUCKETS_S.to_vec())
+            .build();
+
         Ok(Self {
             content_config,
             tracer_provider: pipeline.tracer_provider.clone(),
@@ -366,6 +400,10 @@ impl OtelObserver {
             memory_audit_count,
             rag_retrieve_count,
             rag_retrieve_duration,
+            session_queue_timeouts,
+            session_queue_full,
+            steering_refusals,
+            ws_upgrade_duration,
             active_agent_spans: Mutex::new(HashMap::new()),
         })
     }
@@ -998,6 +1036,24 @@ impl Observer for OtelObserver {
             }
             ObserverMetric::QueueDepth(d) => {
                 self.queue_depth.record(*d, &[]);
+            }
+            ObserverMetric::SessionQueueTimeouts(n) => {
+                self.session_queue_timeouts.add(*n, &[]);
+            }
+            ObserverMetric::SessionQueueFull(n) => {
+                self.session_queue_full.add(*n, &[]);
+            }
+            ObserverMetric::SteeringRefusals { code, key_class } => {
+                self.steering_refusals.add(
+                    1,
+                    &[
+                        KeyValue::new("code", *code),
+                        KeyValue::new("key_class", *key_class),
+                    ],
+                );
+            }
+            ObserverMetric::WsUpgradeDuration(d) => {
+                self.ws_upgrade_duration.record(d.as_secs_f64(), &[]);
             }
         }
     }
@@ -1682,6 +1738,22 @@ mod tests {
         obs.record_metric(&ObserverMetric::TokensUsed(0));
         obs.record_metric(&ObserverMetric::ActiveSessions(3));
         obs.record_metric(&ObserverMetric::QueueDepth(42));
+        // S3b-by-directive (spec #2984): the WS turn-path metrics ride the
+        // same ObserverMetric → OtelObserver instrument path agent_duration
+        // proves in prod.
+        obs.record_metric(&ObserverMetric::SessionQueueFull(1));
+        obs.record_metric(&ObserverMetric::SessionQueueTimeouts(2));
+        obs.record_metric(&ObserverMetric::SteeringRefusals {
+            code: "STEERING_QUEUE_FULL",
+            key_class: "gw",
+        });
+        obs.record_metric(&ObserverMetric::SteeringRefusals {
+            code: "STEERING_CLOSED",
+            key_class: "other",
+        });
+        obs.record_metric(&ObserverMetric::WsUpgradeDuration(Duration::from_millis(
+            7_500,
+        )));
     }
 
     #[test]

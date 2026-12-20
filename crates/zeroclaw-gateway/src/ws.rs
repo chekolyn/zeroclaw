@@ -261,7 +261,17 @@ pub async fn handle_ws_chat(
         approval_subject: auth_subject,
         session: session_watch,
     };
+    // The upgrade handshake duration (S3b-by-directive, spec #2984): from the
+    // request entering this handler to the socket being established. The
+    // Phase-1 diagnosis measured 7-18 s upgrades the client experienced as
+    // dead air; this histogram is what makes them visible server-side.
+    let upgrade_started = std::time::Instant::now();
     ws.on_upgrade(move |socket| {
+        state.observer.record_metric(
+            &zeroclaw_runtime::observability::traits::ObserverMetric::WsUpgradeDuration(
+                upgrade_started.elapsed(),
+            ),
+        );
         handle_socket(
             socket,
             state,
@@ -293,6 +303,28 @@ pub(crate) fn websocket_ping_interval(
 /// Close code for "this endpoint is going away" (RFC 6455, 1001): the peer
 /// did nothing wrong and should connect again.
 const WS_CLOSE_GOING_AWAY: u16 = 1001;
+
+/// RAII record for the WS session lifecycle: logs `session_close` with the
+/// connection duration when the chat handler exits, however it exits (clean
+/// close, stop, session end, peer gone).
+struct WsSessionCloseRecord {
+    session_key: String,
+    started_at: std::time::Instant,
+}
+
+impl Drop for WsSessionCloseRecord {
+    fn drop(&mut self) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Disconnect)
+                .with_attrs(::serde_json::json!({
+                    "session_key": self.session_key,
+                    "duration_secs": self.started_at.elapsed().as_secs_f64(),
+                })),
+            "ws session closed"
+        );
+    }
+}
 
 /// How long a closing socket waits for the peer's own close frame.
 const WS_CLOSE_HANDSHAKE_GRACE: Duration = Duration::from_secs(2);
@@ -699,6 +731,26 @@ async fn handle_socket(
         .send(Message::Text(session_start.to_string().into()))
         .await;
 
+    // WS session lifecycle records (spec #2984, the amendment): the
+    // diagnosis reads session starts and closes server-side — how long
+    // sockets lived and when they went away — not just the client's view.
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Connect).with_attrs(
+            ::serde_json::json!({
+                "session_key": session_key,
+                "agent": agent_alias,
+                "resumed": resumed,
+                "message_count": message_count,
+            })
+        ),
+        "ws session started"
+    );
+    let _session_close_record = WsSessionCloseRecord {
+        session_key: session_key.clone(),
+        started_at: std::time::Instant::now(),
+    };
+
     let mut first_msg_fallback: Option<String> = None;
     let mut requested_cwd = session_cwd;
     let mut ping_interval = websocket_ping_interval(&config);
@@ -978,6 +1030,21 @@ async fn handle_socket(
                         let _session_guard = match acquired {
                             Ok(guard) => guard,
                             Err(e) => {
+                                let pending = session_queue_pending_depth(
+                                    &state.session_queue,
+                                    &session_key,
+                                    &e,
+                                )
+                                .await;
+                                record_session_queue_rejection(&session_key, &e, pending);
+                                state.observer.record_metric(&match &e {
+                                    crate::session_queue::SessionQueueError::QueueFull { .. } => {
+                                        zeroclaw_runtime::observability::traits::ObserverMetric::SessionQueueFull(1)
+                                    }
+                                    crate::session_queue::SessionQueueError::Timeout { .. } => {
+                                        zeroclaw_runtime::observability::traits::ObserverMetric::SessionQueueTimeouts(1)
+                                    }
+                                });
                                 let err = serde_json::json!({
                                     "type": "error",
                                     "message": e.to_string(),
@@ -1197,6 +1264,21 @@ async fn handle_socket(
                 let _session_guard = match acquired {
                     Ok(guard) => guard,
                     Err(e) => {
+                        let pending = session_queue_pending_depth(
+                            &state.session_queue,
+                            &session_key,
+                            &e,
+                        )
+                        .await;
+                        record_session_queue_rejection(&session_key, &e, pending);
+                        state.observer.record_metric(&match &e {
+                            crate::session_queue::SessionQueueError::QueueFull { .. } => {
+                                zeroclaw_runtime::observability::traits::ObserverMetric::SessionQueueFull(1)
+                            }
+                            crate::session_queue::SessionQueueError::Timeout { .. } => {
+                                zeroclaw_runtime::observability::traits::ObserverMetric::SessionQueueTimeouts(1)
+                            }
+                        });
                         let err = serde_json::json!({
                             "type": "error",
                             "message": e.to_string(),
@@ -1314,6 +1396,13 @@ async fn acquire_turn_permit(
     session_watch: &mut Option<crate::dashboard_session::SessionWatch>,
 ) -> Result<Result<crate::session_queue::SessionGuard, crate::session_queue::SessionQueueError>, u16>
 {
+    // While this await runs, the socket's select loop — and with it its ping
+    // arm — is not running: a permit wait of a keepalive cycle or more is a
+    // cycle the client saw server silence for (the repro's 1011 shape). The
+    // wait length is recorded so the responsiveness diagnosis sees the stall
+    // server-side, before the client's keepalive math kills the socket.
+    let ping_interval_secs = state.config.read().gateway.websocket_ping_interval_secs;
+    let started = std::time::Instant::now();
     let acquired = tokio::select! {
         biased;
         code = crate::dashboard_session::session_lost(&mut *session_watch, state) => {
@@ -1321,6 +1410,20 @@ async fn acquire_turn_permit(
         }
         acquired = state.session_queue.acquire(session_key) => acquired,
     };
+    let waited = started.elapsed();
+    if ping_interval_secs > 0 && waited >= Duration::from_secs(ping_interval_secs) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "session_key": session_key,
+                    "waited_secs": waited.as_secs_f64(),
+                    "ping_interval_secs": ping_interval_secs,
+                })),
+            "ws pump missed a keepalive cycle waiting for the session permit"
+        );
+    }
     if acquired.is_ok() {
         crate::dashboard_session::session_admits_now(session_watch, state).await?;
     }
@@ -1385,6 +1488,74 @@ fn session_queue_ws_error_code(error: &crate::session_queue::SessionQueueError) 
         crate::session_queue::SessionQueueError::QueueFull { .. } => "SESSION_QUEUE_FULL",
         crate::session_queue::SessionQueueError::Timeout { .. } => "SESSION_QUEUE_TIMEOUT",
     }
+}
+
+/// The bounded session-key class a metric label may carry: `gw` for keys
+/// carrying the gateway `gw_` prefix (the WS/dashboard interactive class),
+/// `other` for everything else. The raw key never becomes a metric label.
+fn session_key_class(session_key: &str) -> &'static str {
+    if session_key.starts_with(GW_SESSION_PREFIX) {
+        "gw"
+    } else {
+        "other"
+    }
+}
+
+/// The pending depth a session-queue rejection record carries: the exact
+/// pre-wait depth for `QueueFull` (it rides the error), the observed queue
+/// depth for `Timeout` (the error carries none, and the waiter's
+/// registration is already released when the timeout surfaces).
+async fn session_queue_pending_depth(
+    queue: &crate::session_queue::SessionActorQueue,
+    session_key: &str,
+    error: &crate::session_queue::SessionQueueError,
+) -> usize {
+    match error {
+        crate::session_queue::SessionQueueError::QueueFull { depth, .. } => *depth,
+        crate::session_queue::SessionQueueError::Timeout { .. } => {
+            queue.queue_depth(session_key).await
+        }
+    }
+}
+
+/// S3a (spec #2984): a session-queue rejection was previously reported only
+/// to the client. This WARN row — session key, rejection code, and the
+/// pending depth — is what the responsiveness diagnosis reads in the
+/// zeroclaw_log pipeline when a turn could not even queue.
+fn record_session_queue_rejection(
+    session_key: &str,
+    error: &crate::session_queue::SessionQueueError,
+    pending_depth: usize,
+) {
+    let code = session_queue_ws_error_code(error);
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_key": session_key,
+                "code": code,
+                "pending_depth": pending_depth,
+            })),
+        "session queue rejected a turn"
+    );
+}
+
+/// S3a (spec #2984): a steering refusal was previously reported only to the
+/// client. This WARN row records it server-side with the refusal code and
+/// the queued steering count at the refusal.
+fn record_steering_refusal(session_key: &str, code: &'static str, pending_depth: usize) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "session_key": session_key,
+                "code": code,
+                "pending_depth": pending_depth,
+            })),
+        "steering message refused"
+    );
 }
 
 /// Replace the session's durable transcript and breadcrumb flag with
@@ -2136,8 +2307,12 @@ async fn process_chat_message(
 
     // Channel for streaming turn events from the agent.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+    // S2 (spec #2984): the steering cap is `[gateway] steering_queue_depth`
+    // (default 128, raised from the pre-config hardcoded 32), read when the
+    // turn starts.
+    let steering_depth = state.config.read().gateway.steering_queue_depth;
     let (steering_tx, mut steering_rx) =
-        tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(32);
+        tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(steering_depth);
 
     let content_owned = content.to_string();
     let session_key_owned = session_key.to_string();
@@ -2330,6 +2505,19 @@ async fn process_chat_message(
                                         match steering_tx.try_send(gateway_steering_input(content)) {
                                             Ok(()) => {}
                                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                                let pending =
+                                                    steering_depth.saturating_sub(steering_tx.capacity());
+                                                record_steering_refusal(
+                                                    session_key,
+                                                    "STEERING_QUEUE_FULL",
+                                                    pending,
+                                                );
+                                                state.observer.record_metric(
+                                                    &zeroclaw_runtime::observability::traits::ObserverMetric::SteeringRefusals {
+                                                        code: "STEERING_QUEUE_FULL",
+                                                        key_class: session_key_class(session_key),
+                                                    },
+                                                );
                                                 let err = serde_json::json!({
                                                     "type": "error",
                                                     "message": "Steering queue is full for the running turn",
@@ -2338,6 +2526,19 @@ async fn process_chat_message(
                                                 send_to_viewer!(Message::Text(err.to_string().into()));
                                             }
                                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                                let pending =
+                                                    steering_depth.saturating_sub(steering_tx.capacity());
+                                                record_steering_refusal(
+                                                    session_key,
+                                                    "STEERING_CLOSED",
+                                                    pending,
+                                                );
+                                                state.observer.record_metric(
+                                                    &zeroclaw_runtime::observability::traits::ObserverMetric::SteeringRefusals {
+                                                        code: "STEERING_CLOSED",
+                                                        key_class: session_key_class(session_key),
+                                                    },
+                                                );
                                                 let err = serde_json::json!({
                                                     "type": "error",
                                                     "message": "Running turn is no longer accepting steering messages",
@@ -2844,6 +3045,7 @@ mod tests {
         routing::{get, post},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+    use zeroclaw_runtime::observability::traits::ObserverMetric;
 
     #[test]
     fn ws_terminal_failure_uses_localized_message_without_reclassifying_diagnostic() {
@@ -3437,7 +3639,31 @@ data: {{\"type\":\"message_stop\"}}\n\n"
         servers: Vec<tokio::task::JoinHandle<()>>,
         /// Present when the gateway serves dashboard sign-in.
         signed_in: Option<SignedInParts>,
+        /// Every metric the gateway recorded, for counter assertions.
+        metrics: Arc<RecordingMetricsObserver>,
         _tmp: tempfile::TempDir,
+    }
+
+    /// A test Observer that keeps every recorded metric so the WS tests can
+    /// assert the rejection counters increment on their classes.
+    struct RecordingMetricsObserver {
+        metrics: parking_lot::Mutex<Vec<zeroclaw_runtime::observability::traits::ObserverMetric>>,
+    }
+
+    impl zeroclaw_runtime::observability::Observer for RecordingMetricsObserver {
+        fn record_event(&self, _event: &zeroclaw_runtime::observability::traits::ObserverEvent) {}
+
+        fn record_metric(&self, metric: &zeroclaw_runtime::observability::traits::ObserverMetric) {
+            self.metrics.lock().push(metric.clone());
+        }
+
+        fn name(&self) -> &str {
+            "recording-metrics"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 
     /// The sign-in half of a signed-in fixture: the session authority, and
@@ -3573,9 +3799,14 @@ data: {{\"type\":\"message_stop\"}}\n\n"
 
             let backend = zeroclaw_infra::make_session_backend(&workspace, "sqlite")
                 .expect("sqlite session backend");
+            let metrics = Arc::new(RecordingMetricsObserver {
+                metrics: parking_lot::Mutex::new(Vec::new()),
+            });
             if sign_in.is_none() {
                 let state = AppState {
                     session_backend: Some(backend.clone()),
+                    observer: Arc::clone(&metrics)
+                        as Arc<dyn zeroclaw_runtime::observability::Observer>,
                     ..crate::api::tests::test_state(config)
                 };
                 let gateway_app = Router::new()
@@ -3599,6 +3830,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     scripted_tails: Arc::clone(&scripted_tails),
                     servers: vec![mock_server, gateway_server],
                     signed_in: None,
+                    metrics,
                     _tmp: tmp,
                 };
             }
@@ -3618,6 +3850,8 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             let state = AppState {
                 session_backend: Some(backend.clone()),
                 pairing,
+                observer: Arc::clone(&metrics)
+                    as Arc<dyn zeroclaw_runtime::observability::Observer>,
                 ..crate::api::tests::test_state(config.clone())
             };
             let dashboard = Arc::new(
@@ -3655,6 +3889,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
                     rpc_auth,
                     config,
                 }),
+                metrics,
                 _tmp: tmp,
             }
         }
@@ -3663,6 +3898,19 @@ data: {{\"type\":\"message_stop\"}}\n\n"
             self.signed_in
                 .as_ref()
                 .expect("a fixture spawned with spawn_signed_in")
+        }
+
+        /// How many times the gateway recorded a metric matching `pred`.
+        fn metric_count(
+            &self,
+            pred: impl Fn(&zeroclaw_runtime::observability::traits::ObserverMetric) -> bool,
+        ) -> usize {
+            self.metrics
+                .metrics
+                .lock()
+                .iter()
+                .filter(|m| pred(m))
+                .count()
         }
 
         /// Sign `alice` in through the configured provider; the cookie header
@@ -4230,6 +4478,248 @@ data: {\"type\":\"message_stop\"}\n\n",
             .is_ok();
         assert!(!started, "the queued message started a turn after sign-out");
         fixture.shutdown();
+    }
+
+    // ── S2/S3a (spec #2984): the steering cap becomes config, and the
+    //    refusal/rejection paths leave server-side records ─────────────
+
+    /// A full steering queue refuses the message to the client (existing
+    /// behavior) and counts the refusal with its bounded labels. The config
+    /// value `steering_queue_depth = 1` proves S2's wiring: with the old
+    /// hardcoded 32 the second message would be accepted and no refusal
+    /// could occur this early. (The refusal's WARN row and the lifecycle
+    /// rows are asserted in the unit tests — the process-global broadcast
+    /// hook this e2e would have to poll is contended in the parallel suite.)
+    #[test]
+    fn a_full_steering_queue_refusal_is_recorded_server_side() {
+        run_ws_regression(
+            "ws-steering-full-recorded",
+            a_full_steering_queue_refusal_is_recorded_server_side_inner,
+        );
+    }
+
+    async fn a_full_steering_queue_refusal_is_recorded_server_side_inner() {
+        let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+        let mut fixture = ParkedTurnFixture::spawn_signed_in_with(&idp.uri(), |config| {
+            config.gateway.steering_queue_depth = 1;
+        })
+        .await;
+
+        let (cookie, _) = fixture.sign_in(3600).await;
+        let session_id = "steering-full-recorded";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        let (mut client, _) = fixture.connect_signed_in(session_id, &cookie).await;
+        assert!(
+            fixture.metric_count(|m| matches!(m, ObserverMetric::WsUpgradeDuration(_))) >= 1,
+            "the upgrade handshake is measured"
+        );
+        fixture
+            .start_parked_turn(&mut client, "hold this turn")
+            .await;
+
+        // Mid-turn steering: the first message takes the single configured
+        // slot; the second is refused while the parked turn is not draining.
+        send_raw(
+            &mut client,
+            serde_json::json!({"type": "message", "content": "steer one"}),
+        )
+        .await;
+        send_raw(
+            &mut client,
+            serde_json::json!({"type": "message", "content": "steer two"}),
+        )
+        .await;
+        let err = next_frame_of(&mut client, "error").await;
+        assert_eq!(
+            err["code"], "STEERING_QUEUE_FULL",
+            "the configured depth must size the steering channel"
+        );
+        assert_eq!(
+            fixture.metric_count(|m| matches!(
+                m,
+                ObserverMetric::SteeringRefusals {
+                    code: "STEERING_QUEUE_FULL",
+                    key_class: "gw"
+                }
+            )),
+            1,
+            "the refusal is counted once, labeled by code and the bounded key class"
+        );
+
+        // Releasing finishes the parked stream; the queued steering message
+        // is drained between rounds and starts one more provider round, which
+        // also needs releasing before the turn settles.
+        fixture.release_next();
+        let _steered_round = fixture.next_provider_request().await;
+        fixture.release_next();
+        fixture.wait_for_turn_to_settle(&session_key).await;
+        fixture.shutdown();
+    }
+
+    /// A `SESSION_QUEUE_FULL` rejection is reported to the client (existing
+    /// behavior) and counted on its class. (The rejection's WARN row is
+    /// asserted in the unit tests — the process-global broadcast hook this
+    /// e2e would have to poll is contended in the parallel suite.)
+    #[test]
+    fn a_session_queue_full_rejection_is_recorded_server_side() {
+        run_ws_regression(
+            "ws-session-queue-full-recorded",
+            a_session_queue_full_rejection_is_recorded_server_side_inner,
+        );
+    }
+
+    async fn a_session_queue_full_rejection_is_recorded_server_side_inner() {
+        let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+        let mut fixture = ParkedTurnFixture::spawn_signed_in(&idp.uri()).await;
+
+        let (cookie, _) = fixture.sign_in(3600).await;
+        let session_id = "queue-full-recorded";
+        let session_key = format!("{GW_SESSION_PREFIX}{session_id}");
+        // The running turn holds the session's single permit and one pending
+        // slot; the queue's depth is 8 (lib.rs constructs it 8/30/600), so
+        // seven queued messages fill it and the eighth is rejected pre-wait.
+        let (mut holder, _) = fixture.connect_signed_in(session_id, &cookie).await;
+        fixture
+            .start_parked_turn(&mut holder, "hold the permit")
+            .await;
+
+        let mut queued = Vec::new();
+        for n in 0..7 {
+            let (mut socket, _) = fixture.connect_signed_in(session_id, &cookie).await;
+            send_chat(&mut socket, &format!("queued {n}")).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fixture.state.session_queue.queue_depth(&session_key).await < n + 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "queued message {n} never registered with the session queue"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            queued.push(socket);
+        }
+
+        // One more message: the queue is full, the rejection is pre-wait.
+        let (mut rejected, _) = fixture.connect_signed_in(session_id, &cookie).await;
+        send_chat(&mut rejected, "reject me").await;
+        let err = next_frame_of(&mut rejected, "error").await;
+        assert_eq!(
+            err["code"], "SESSION_QUEUE_FULL",
+            "the eighth queued message is rejected at depth 8"
+        );
+        assert_eq!(
+            fixture.metric_count(|m| matches!(m, ObserverMetric::SessionQueueFull(1))),
+            1,
+            "the queue-full counter increments on its rejection class"
+        );
+        assert_eq!(
+            fixture.metric_count(|m| matches!(m, ObserverMetric::SessionQueueTimeouts(_))),
+            0,
+            "a pre-wait rejection is not counted as a timeout"
+        );
+
+        // The waiters die with the runtime: releasing the parked turn would
+        // admit each of them into a fresh provider request, which this test
+        // has no interest in. Drop the sockets and shut down.
+        for socket in queued {
+            disconnect_viewer(socket).await;
+        }
+        disconnect_viewer(holder).await;
+        fixture.shutdown();
+    }
+
+    /// A permit wait of a keepalive cycle or more means the socket's pump
+    /// sent no pings for that long — the repro's 1011 shape. The stall
+    /// record fires server-side when the wait ends, before the client's
+    /// keepalive math would kill the socket.
+    ///
+    /// Driven at `acquire_turn_permit` itself (the detection lives there):
+    /// a keepalive cycle of 1s, a permit held by another acquirer, a wait
+    /// held past the cycle, then the release. The unit form keeps the
+    /// process-global broadcast hook out of the parallel suite's contention.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_permit_wait_longer_than_a_keepalive_cycle_is_recorded_as_a_stall() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.websocket_ping_interval_secs = 1;
+        let state = crate::api::tests::test_state(config);
+        let session_key = "gw_stall-recorded";
+
+        // Hold the session's permit so the acquire below waits. No capture
+        // subscriber yet: the wait itself must not hold the process-global
+        // broadcast hook open, or the parallel suite's other hook users
+        // collide with it. The capture opens just before the release, so the
+        // record lands in a channel this test alone holds.
+        let holder = state.session_queue.acquire(session_key).await.unwrap();
+
+        let permit_state = state.clone();
+        let mut watch = None;
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            acquire_turn_permit(&permit_state, session_key, &mut watch).await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.session_queue.queue_depth(session_key).await < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the waiter never registered with the session queue"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Hold the wait past one keepalive cycle.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        drop(holder);
+        let acquired = waiter.await.expect("the permit wait completes");
+        acquired.expect("the waiter is admitted once the permit frees");
+
+        let row = wait_for_log_session_event(
+            &mut rx,
+            "ws pump missed a keepalive cycle waiting for the session permit",
+            session_key,
+        )
+        .await;
+        let waited = row["attributes"]["waited_secs"].as_f64().unwrap_or(0.0);
+        assert!(
+            waited >= 1.0,
+            "the stall record carries the wait the pump was down; got: {row}"
+        );
+        assert_eq!(
+            row["attributes"]["ping_interval_secs"], 1,
+            "the row names the cycle that was missed"
+        );
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
+    /// The close record is RAII: however the chat handler exits, the row is
+    /// emitted once, with the session key and the connection duration.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn dropping_the_socket_handler_records_the_session_close() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        {
+            let _session = WsSessionCloseRecord {
+                session_key: "gw_close-recorded".to_string(),
+                started_at: std::time::Instant::now(),
+            };
+        }
+
+        let row =
+            wait_for_log_session_event(&mut rx, "ws session closed", "gw_close-recorded").await;
+        assert!(
+            row["attributes"]["duration_secs"].as_f64().is_some(),
+            "the close row carries the connection duration; got: {row}"
+        );
+        zeroclaw_log::clear_broadcast_hook();
     }
 
     #[test]
@@ -5985,6 +6475,170 @@ data: {\"type\":\"message_stop\"}\n\n",
             }),
             "SESSION_QUEUE_TIMEOUT"
         );
+    }
+
+    /// Poll the capture subscriber until a row with `message` and
+    /// `session_key` arrives, or fail after two seconds.
+    async fn wait_for_log_session_event(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message: &'static str,
+        session_key: &str,
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {message} row for {session_key} within 2s"
+            );
+            match rx.try_recv() {
+                Ok(value)
+                    if value.get("message").and_then(|m| m.as_str()) == Some(message)
+                        && value["attributes"]["session_key"].as_str() == Some(session_key) =>
+                {
+                    break value;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                    panic!("the broadcast hook closed before the row arrived");
+                }
+            }
+        }
+    }
+
+    /// Poll the capture subscriber until a row with `message`, `code` and
+    /// `session_key` arrives, or fail after two seconds.
+    async fn wait_for_log_row(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message: &'static str,
+        code: &str,
+        session_key: &str,
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {message} row with code {code} for {session_key} within 2s"
+            );
+            match rx.try_recv() {
+                Ok(value)
+                    if value.get("message").and_then(|m| m.as_str()) == Some(message)
+                        && value["attributes"]["code"].as_str() == Some(code)
+                        && value["attributes"]["session_key"].as_str() == Some(session_key) =>
+                {
+                    break value;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                    panic!("the broadcast hook closed before the row arrived");
+                }
+            }
+        }
+    }
+
+    // ── S3a (spec #2984): server-side rejection records ─────────────
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn queue_rejection_record_fires_for_the_full_class() {
+        use crate::session_queue::SessionQueueError;
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        record_session_queue_rejection(
+            "gw_record_full",
+            &SessionQueueError::QueueFull {
+                session_id: "gw_record_full".into(),
+                depth: 8,
+            },
+            8,
+        );
+        zeroclaw_log::clear_broadcast_hook();
+
+        let row = wait_for_log_row(
+            &mut rx,
+            "session queue rejected a turn",
+            "SESSION_QUEUE_FULL",
+            "gw_record_full",
+        )
+        .await;
+        assert_eq!(
+            row["attributes"]["pending_depth"], 8,
+            "the row carries the pre-wait depth the rejection saw"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn queue_rejection_record_fires_for_the_timeout_class() {
+        use crate::session_queue::SessionQueueError;
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        record_session_queue_rejection(
+            "gw_record_timeout",
+            &SessionQueueError::Timeout {
+                session_id: "gw_record_timeout".into(),
+            },
+            3,
+        );
+        zeroclaw_log::clear_broadcast_hook();
+
+        let row = wait_for_log_row(
+            &mut rx,
+            "session queue rejected a turn",
+            "SESSION_QUEUE_TIMEOUT",
+            "gw_record_timeout",
+        )
+        .await;
+        assert_eq!(
+            row["attributes"]["pending_depth"], 3,
+            "the row carries the depth observed when the timeout surfaced"
+        );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn steering_refusal_record_fires_for_each_class() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        record_steering_refusal("gw_steered_full", "STEERING_QUEUE_FULL", 1);
+        record_steering_refusal("gw_steered_closed", "STEERING_CLOSED", 2);
+        zeroclaw_log::clear_broadcast_hook();
+
+        let full = wait_for_log_row(
+            &mut rx,
+            "steering message refused",
+            "STEERING_QUEUE_FULL",
+            "gw_steered_full",
+        )
+        .await;
+        assert_eq!(full["attributes"]["pending_depth"], 1);
+        let closed = wait_for_log_row(
+            &mut rx,
+            "steering message refused",
+            "STEERING_CLOSED",
+            "gw_steered_closed",
+        )
+        .await;
+        assert_eq!(closed["attributes"]["pending_depth"], 2);
     }
 
     struct DeletedSessionBackend {

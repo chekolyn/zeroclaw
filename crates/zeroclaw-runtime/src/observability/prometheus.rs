@@ -32,6 +32,12 @@ pub struct PrometheusObserver {
     tokens_used: prometheus::IntGauge,
     active_sessions: GaugeVec,
     queue_depth: GaugeVec,
+
+    // WS turn-path metrics (spec #2984 S3b-by-directive)
+    session_queue_timeouts: prometheus::IntCounter,
+    session_queue_full: prometheus::IntCounter,
+    steering_refusals: prometheus::IntCounterVec,
+    ws_upgrade_duration: prometheus::Histogram,
 }
 
 impl Default for PrometheusObserver {
@@ -183,6 +189,38 @@ impl PrometheusObserver {
         )
         .expect("valid metric");
 
+        let session_queue_timeouts = prometheus::IntCounter::new(
+            "zeroclaw_session_queue_timeouts_total",
+            "Session-queue turn waits that timed out",
+        )
+        .expect("valid metric");
+
+        let session_queue_full = prometheus::IntCounter::new(
+            "zeroclaw_session_queue_full_total",
+            "Session-queue admissions rejected pre-wait",
+        )
+        .expect("valid metric");
+
+        let steering_refusals = IntCounterVec::new(
+            prometheus::Opts::new(
+                "zeroclaw_steering_refusals_total",
+                "Mid-turn steering messages refused, by refusal code and session-key class",
+            ),
+            &["code", "key_class"],
+        )
+        .expect("valid metric");
+
+        let ws_upgrade_duration = Histogram::with_opts(
+            HistogramOpts::new(
+                "zeroclaw_ws_upgrade_duration_seconds",
+                "WebSocket chat upgrade handshake duration in seconds",
+            )
+            .buckets(vec![
+                0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0,
+            ]),
+        )
+        .expect("valid metric");
+
         // Register all metrics
         registry.register(Box::new(agent_starts.clone())).ok();
         registry.register(Box::new(llm_requests.clone())).ok();
@@ -207,6 +245,14 @@ impl PrometheusObserver {
         registry.register(Box::new(tokens_used.clone())).ok();
         registry.register(Box::new(active_sessions.clone())).ok();
         registry.register(Box::new(queue_depth.clone())).ok();
+        registry
+            .register(Box::new(session_queue_timeouts.clone()))
+            .ok();
+        registry.register(Box::new(session_queue_full.clone())).ok();
+        registry.register(Box::new(steering_refusals.clone())).ok();
+        registry
+            .register(Box::new(ws_upgrade_duration.clone()))
+            .ok();
 
         Self {
             registry,
@@ -229,6 +275,10 @@ impl PrometheusObserver {
             tokens_used,
             active_sessions,
             queue_depth,
+            session_queue_timeouts,
+            session_queue_full,
+            steering_refusals,
+            ws_upgrade_duration,
         }
     }
 
@@ -389,6 +439,20 @@ impl Observer for PrometheusObserver {
                     .with_label_values(&[] as &[&str])
                     .set(*d as f64);
             }
+            ObserverMetric::SessionQueueTimeouts(n) => {
+                self.session_queue_timeouts.inc_by(*n);
+            }
+            ObserverMetric::SessionQueueFull(n) => {
+                self.session_queue_full.inc_by(*n);
+            }
+            ObserverMetric::SteeringRefusals { code, key_class } => {
+                self.steering_refusals
+                    .with_label_values(&[code, key_class])
+                    .inc();
+            }
+            ObserverMetric::WsUpgradeDuration(d) => {
+                self.ws_upgrade_duration.observe(d.as_secs_f64());
+            }
         }
     }
 
@@ -493,6 +557,65 @@ mod tests {
         obs.record_metric(&ObserverMetric::TokensUsed(0));
         obs.record_metric(&ObserverMetric::ActiveSessions(3));
         obs.record_metric(&ObserverMetric::QueueDepth(42));
+    }
+
+    /// S3b-by-directive (spec #2984): the WS turn-path counters ride the same
+    /// ObserverMetric path the otel backend proves in prod, and every backend
+    /// maps them. The prometheus registry gives the value-bearing presence
+    /// assertions: the counters increment on their rejection classes and the
+    /// steering series are bounded to the refusal code plus the session-key
+    /// class — never the raw key.
+    #[test]
+    fn ws_rejection_counters_increment_per_class_with_bounded_labels() {
+        let obs = PrometheusObserver::new();
+        obs.record_metric(&ObserverMetric::SessionQueueFull(1));
+        obs.record_metric(&ObserverMetric::SessionQueueTimeouts(2));
+        obs.record_metric(&ObserverMetric::SteeringRefusals {
+            code: "STEERING_QUEUE_FULL",
+            key_class: "gw",
+        });
+        obs.record_metric(&ObserverMetric::SteeringRefusals {
+            code: "STEERING_CLOSED",
+            key_class: "other",
+        });
+        obs.record_metric(&ObserverMetric::WsUpgradeDuration(Duration::from_millis(
+            7_500,
+        )));
+
+        let output = obs.encode();
+        assert!(
+            output.contains("zeroclaw_session_queue_full_total 1"),
+            "the queue-full counter carries its class value; got: {output}"
+        );
+        assert!(
+            output.contains("zeroclaw_session_queue_timeouts_total 2"),
+            "the queue-timeout counter carries its class value; got: {output}"
+        );
+        assert!(
+            output.contains(
+                r#"zeroclaw_steering_refusals_total{code="STEERING_QUEUE_FULL",key_class="gw"} 1"#
+            ),
+            "the steering refusals are labeled by refusal code and the bounded \
+             session-key class; got: {output}"
+        );
+        assert!(
+            output.contains(
+                r#"zeroclaw_steering_refusals_total{code="STEERING_CLOSED",key_class="other"} 1"#
+            ),
+            "the closed-refusal series is separate and bounded; got: {output}"
+        );
+        assert!(
+            !output.contains("gw_"),
+            "no raw session key may reach a metric label; got: {output}"
+        );
+        assert!(
+            output.contains("zeroclaw_ws_upgrade_duration_seconds"),
+            "the upgrade-duration histogram is present; got: {output}"
+        );
+        assert!(
+            output.contains("zeroclaw_ws_upgrade_duration_seconds_bucket{le=\"10\"} 1"),
+            "a 7.5s upgrade lands in the stall-resolution buckets; got: {output}"
+        );
     }
 
     #[test]
