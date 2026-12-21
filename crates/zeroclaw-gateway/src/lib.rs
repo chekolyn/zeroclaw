@@ -2591,7 +2591,11 @@ pub async fn run_gateway_with_plugin_webhooks(
         node_registry,
         mdns_peer_registry,
         session_backend,
-        session_queue: Arc::new(session_queue::SessionActorQueue::new(8, 30, 600)),
+        session_queue: Arc::new(session_queue::SessionActorQueue::new(
+            config.gateway.session_queue_depth,
+            config.gateway.session_queue_timeout_secs,
+            config.gateway.session_queue_idle_ttl_secs,
+        )),
         device_registry,
         path_prefix: path_prefix.unwrap_or("").to_string(),
         web_dist_dir,

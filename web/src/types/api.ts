@@ -238,7 +238,8 @@ export interface WsMessage {
     | "approval_request"
     | "history_trimmed"
     | "safeguard_fallback"
-    | "aborted";
+    | "aborted"
+    | "queued";
   content?: string;
   full_response?: string;
   name?: string;
