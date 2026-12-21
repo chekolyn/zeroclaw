@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::hooks::traits::{HookHandler, HookResult};
+use crate::observability::{Observer, ObserverEvent};
 use zeroclaw_api::hook::{PromptBuildHookContext, ToolCallHookContext};
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::RulesHookConfig;
@@ -633,15 +634,11 @@ enum MarkerKind {
 /// the snapshot is reused without a walk.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiscoveryEntry {
-    /// The canonical floor this entry describes.
-    floor: PathBuf,
-    /// Floor mtime (unix secs) at discovery time.
-    floor_mtime: u64,
     /// `(path, kind, mtime_secs)` for every marker discovered.
     markers: Vec<(PathBuf, MarkerKind, u64)>,
     /// The discovered repo roots (canonical).
     roots: Vec<PathBuf>,
-    /// Every discovered AGENTS.md path (absolute), from the same bounded walk.
+    /// Every discovered `AGENTS.md` path (absolute), from the same bounded walk.
     agents_md: Vec<PathBuf>,
     /// When the walk that produced this entry ran. Drives [`DISCOVERY_CACHE_TTL`]
     /// — the backstop for markers that APPEAR without touching a recorded
@@ -650,22 +647,79 @@ pub(crate) struct DiscoveryEntry {
 }
 
 /// How long a cached floor is trusted for STRUCTURAL changes (a marker that
-/// appeared or disappeared) before it is re-walked regardless of mtimes.
+/// appeared or disappeared) before a refresh walk is kicked regardless of
+/// mtimes.
 ///
-/// Existing markers are validated on every turn by mtime, so an edited rule or
-/// `AGENTS.md` is picked up immediately. What mtimes cannot see is a marker
-/// being ADDED in a directory we already walked past (the parent's mtime does
-/// move for a direct child, but not for a grandchild), and a newly cloned repo.
-/// Rather than stat every traversed directory (141K of them on the prod
-/// workspace — far worse than the walk it would replace), the structural check
-/// is bounded by this TTL: five minutes of staleness in exchange for zero
-/// traversal on every other turn.
+/// Validity is deliberately CHEAP: every recorded marker's mtime unchanged,
+/// and the entry younger than this TTL. The floor directory's own mtime is
+/// NOT part of the rule — on a busy workspace it moves whenever a top-level
+/// entry appears, which re-entered the walk far more often than every TTL and
+/// caused the pre-recall gateway hang (each re-walk held the process-global
+/// lock for the whole walk). The cost of the cheap rule: a NEWLY CREATED repo
+/// root or `AGENTS.md` is not seen until the next refresh (at most one TTL
+/// after the last walk, served stale until then). Rule and `AGENTS.md`
+/// CONTENT edits are still picked up immediately: the served list keeps the
+/// same paths, `scan_rules_dir` re-lists live, and the per-file body cache
+/// re-stats each file at load time.
 const DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The process-global discovery cache, keyed by canonical floor path. Bounded
+/// The process-global discovery state: the per-floor snapshots plus the
+/// single-flight registry, keyed by canonical floor path. Entries are bounded
 /// by [`DISCOVERY_CACHE_CAPACITY`] with whole-table flush on overflow (floors
 /// are few; a flush is cheap relative to the walk it saves).
-static DISCOVERY_CACHE: Mutex<Option<HashMap<PathBuf, DiscoveryEntry>>> = Mutex::new(None);
+///
+/// The lock is held ONLY for map reads and writes — NEVER across a walk. A
+/// walk runs lock-free and publishes under a short lock ([`walk_and_publish`]);
+/// a caller that needs a walk either joins the one in flight for its floor
+/// (single-flight) or is served its stale snapshot while a refresh runs
+/// (stale-while-revalidate). Holding the lock across a walk is what stalled
+/// every concurrent turn behind one workspace walk.
+#[derive(Debug, Default)]
+struct DiscoveryState {
+    entries: HashMap<PathBuf, DiscoveryEntry>,
+    /// At most ONE walk per floor in flight. A caller that finds its floor
+    /// here either joins the walk (cold start: it needs the fresh result) or
+    /// is served its stale snapshot (an entry exists: stale-while-revalidate).
+    inflight: HashMap<PathBuf, std::sync::Arc<WalkSlot>>,
+}
+
+static DISCOVERY_STATE: Mutex<Option<DiscoveryState>> = Mutex::new(None);
+
+fn discovery_state() -> &'static Mutex<Option<DiscoveryState>> {
+    &DISCOVERY_STATE
+}
+
+/// The completion slot of one in-flight walk: waiters park on the condvar
+/// until the walk publishes. It owns its own tiny mutex so a waiter never
+/// holds the discovery state lock while waiting.
+#[derive(Debug)]
+struct WalkSlot {
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl WalkSlot {
+    fn new() -> WalkSlot {
+        WalkSlot {
+            done: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Block until the walk that owns this slot publishes. The caller must
+    /// NOT hold the discovery state lock while waiting.
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        while !*done {
+            done = self.cv.wait(done).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn complete(&self) {
+        *self.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.cv.notify_all();
+    }
+}
 
 /// Diagnostic counters for the discovery hot path: how many times a turn did a
 /// stat-only cache hit (no walk) vs a re-walk, and the cumulative walk cost.
@@ -676,6 +730,9 @@ static DISCOVERY_CACHE: Mutex<Option<HashMap<PathBuf, DiscoveryEntry>>> = Mutex:
 pub(crate) struct DiscoveryStats {
     /// Stat-only cache hits (no traversal).
     pub stat_hits: u64,
+    /// Stale-while-revalidate serves: the caller got the previous snapshot
+    /// while a refresh walk for the floor ran in the background.
+    pub stale_serves: u64,
     /// Full walks performed (first turn + any invalidated turn).
     pub walks: u64,
     /// Cumulative millis spent walking.
@@ -695,6 +752,7 @@ static DISCOVERY_STATS: Mutex<DiscoveryStats> = Mutex::new(DiscoveryStats::EMPTY
 impl DiscoveryStats {
     const EMPTY: DiscoveryStats = DiscoveryStats {
         stat_hits: 0,
+        stale_serves: 0,
         walks: 0,
         walk_millis: 0,
         last_stat_millis: 0,
@@ -706,6 +764,7 @@ impl DiscoveryStats {
         let g = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
         DiscoveryStats {
             stat_hits: g.stat_hits,
+            stale_serves: g.stale_serves,
             walks: g.walks,
             walk_millis: g.walk_millis,
             last_stat_millis: g.last_stat_millis,
@@ -716,10 +775,6 @@ impl DiscoveryStats {
 }
 
 const DISCOVERY_CACHE_CAPACITY: usize = 64;
-
-fn discovery_cache() -> &'static Mutex<Option<HashMap<PathBuf, DiscoveryEntry>>> {
-    &DISCOVERY_CACHE
-}
 
 fn mtime_secs(p: &Path) -> Option<u64> {
     std::fs::metadata(p)
@@ -954,35 +1009,263 @@ fn walk_floor(
     (roots, markers, agents_md)
 }
 
-/// The cached discovery read: return the floor's repo roots and AGENTS.md
-/// paths with a stat-only revalidation. Returns `(roots, agents_md_paths,
-/// was_walked)` — `was_walked == false` means a pure stat-only cache hit (no
-/// traversal). Diagnostics get the walk duration from the cache entry directly.
-fn discover_floor_cached(floor: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
-    discover_floor_cached_with_ttl(floor, DISCOVERY_CACHE_TTL)
+/// What one discovery read did, with the timings the rules telemetry reports.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiscoveryRead {
+    /// The discovered repo roots (canonical).
+    pub roots: Vec<PathBuf>,
+    /// The discovered AGENTS.md paths (absolute).
+    pub agents_md: Vec<PathBuf>,
+    /// The read's result came from a walk (run by this read, or joined).
+    pub walked: bool,
+    /// The read was a stat-only cache hit.
+    pub cache_hit: bool,
+    /// The read served the stale-while-revalidate snapshot.
+    pub stale_served: bool,
+    /// The read waited on a walk it did not run (a cold-start join).
+    pub joined: bool,
+    /// The walk's duration when this read ran or joined one (ms).
+    pub walk_ms: u128,
+    /// Time the read spent BLOCKED: acquiring the discovery state lock plus
+    /// waiting on a walk's completion slot (ms). The quantity the pre-fix
+    /// turn path left invisible.
+    pub wait_ms: u128,
 }
 
-/// [`discover_floor_cached`] with an explicit structural TTL (tests drive this
-/// with `Duration::ZERO` to force the structural revalidation without sleeping).
-fn discover_floor_cached_with_ttl(
+/// Per-turn aggregate of the discovery reads one prompt build performed.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DiscoveryAgg {
+    reads: u32,
+    hits: u32,
+    walks: u32,
+    stale_serves: u32,
+    walk_ms: u128,
+    wait_ms: u128,
+}
+
+impl DiscoveryAgg {
+    fn absorb(&mut self, r: &DiscoveryRead) {
+        self.reads += 1;
+        if r.cache_hit {
+            self.hits += 1;
+        }
+        if r.walked {
+            self.walks += 1;
+        }
+        if r.stale_served {
+            self.stale_serves += 1;
+        }
+        self.walk_ms += r.walk_ms;
+        self.wait_ms += r.wait_ms;
+    }
+
+    /// Every read was a stat-only cache hit (no walk, no stale serve).
+    fn all_cache_hits(&self) -> bool {
+        self.reads > 0 && self.hits == self.reads
+    }
+}
+
+/// The turn-scoped emission handle a discovery read reports through: the
+/// turn's observer (when the prompt-build site attached one) and its turn id.
+/// The background refresh reuses the kicker's observer with `turn_id: None`.
+#[derive(Clone)]
+pub(crate) struct DiscoveryEmit {
+    observer: std::sync::Arc<dyn crate::observability::Observer>,
+    turn_id: Option<String>,
+}
+
+impl DiscoveryEmit {
+    fn from_ctx(ctx: &PromptBuildHookContext) -> Option<DiscoveryEmit> {
+        let observer = std::sync::Arc::clone(ctx.observer()?);
+        Some(DiscoveryEmit {
+            observer,
+            turn_id: Some(ctx.turn_id().to_string()),
+        })
+    }
+
+    fn emit_read(&self, read: &DiscoveryRead, floor: &Path, background: bool) {
+        self.observer.record_event(&ObserverEvent::RulesDiscovery {
+            floor: floor.display().to_string(),
+            turn_id: if background {
+                None
+            } else {
+                self.turn_id.clone()
+            },
+            background,
+            cache_hit: read.cache_hit,
+            walked: read.walked,
+            joined: read.joined,
+            walk_ms: u64::try_from(read.walk_ms).unwrap_or(u64::MAX),
+            wait_ms: u64::try_from(read.wait_ms).unwrap_or(u64::MAX),
+            roots: read.roots.len(),
+            agents_md: read.agents_md.len(),
+            stale_served: read.stale_served,
+        });
+    }
+
+    /// The walk thread's own event for a spawned walk: the walk's real
+    /// duration and result, with no turn id (a root span).
+    fn emit_background_walk(&self, floor: &Path, walk_ms: u128, roots: usize, agents_md: usize) {
+        self.observer.record_event(&ObserverEvent::RulesDiscovery {
+            floor: floor.display().to_string(),
+            turn_id: None,
+            background: true,
+            cache_hit: false,
+            walked: true,
+            joined: false,
+            walk_ms: u64::try_from(walk_ms).unwrap_or(u64::MAX),
+            wait_ms: 0,
+            roots,
+            agents_md,
+            stale_served: false,
+        });
+    }
+}
+
+/// The discovery engine: decide under the state lock, execute without it,
+/// emit the read's telemetry through `emit` (when the turn attached an
+/// observer), and return the read with its timings.
+fn discover_floor_core(
     floor: &Path,
     ttl: std::time::Duration,
-) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+    walk_inline: bool,
+    emit: Option<&DiscoveryEmit>,
+) -> DiscoveryRead {
+    let t0 = std::time::Instant::now();
     let key = canon(floor);
-    let mut guard = discovery_cache().lock().unwrap_or_else(|p| p.into_inner());
-    let cache = guard.get_or_insert_with(HashMap::new);
+    let plan = decide_discovery_plan(floor, &key, ttl, walk_inline, emit);
+    // The decide phase IS the blocked cost of every non-walk read: acquiring
+    // the discovery state lock plus the stat-only validation.
+    let decide_ms = t0.elapsed().as_millis();
+    let read = match plan {
+        DiscoveryPlan::Hit(roots, agents_md) => DiscoveryRead {
+            roots,
+            agents_md,
+            walked: false,
+            cache_hit: true,
+            stale_served: false,
+            joined: false,
+            walk_ms: 0,
+            wait_ms: decide_ms,
+        },
+        // Stale-while-revalidate: the previous snapshot is served now; the
+        // refresh (kicked here or already in flight) lands for a later call.
+        DiscoveryPlan::ServeStale(roots, agents_md) => DiscoveryRead {
+            roots,
+            agents_md,
+            walked: false,
+            cache_hit: false,
+            stale_served: true,
+            joined: false,
+            walk_ms: 0,
+            wait_ms: decide_ms,
+        },
+        DiscoveryPlan::WalkCold { floor, key, slot } => {
+            if walk_inline {
+                // The caller already runs on a dedicated thread (the startup
+                // warm): walk HERE, off every async worker.
+                let (walk_ms, _roots, _agents) = walk_and_publish(&floor, &key, &slot);
+                let mut read = read_published(&key);
+                read.walked = true;
+                read.joined = false;
+                read.walk_ms = walk_ms;
+                read.wait_ms = decide_ms;
+                read
+            } else {
+                // Cold start: the walk runs on a dedicated thread — never on
+                // the caller's thread (which may be a tokio worker) — and
+                // this caller joins it. Concurrent cold callers share the
+                // same walk.
+                let join_start = std::time::Instant::now();
+                if !spawn_walk_thread(
+                    key.clone(),
+                    floor.clone(),
+                    std::sync::Arc::clone(&slot),
+                    emit.cloned(),
+                ) {
+                    // Thread creation failed (extremely rare): walk inline so
+                    // this caller is still served; the join below is then a
+                    // no-op.
+                    walk_and_publish(&floor, &key, &slot);
+                }
+                slot.wait();
+                let joined_ms = join_start.elapsed().as_millis();
+                let mut read = read_published(&key);
+                read.walked = true;
+                read.joined = true;
+                read.walk_ms = joined_ms;
+                read.wait_ms = decide_ms + joined_ms;
+                read
+            }
+        }
+        DiscoveryPlan::JoinWalk(slot) => {
+            // A walk for this floor is already in flight: share it instead of
+            // walking again.
+            let join_start = std::time::Instant::now();
+            slot.wait();
+            let joined_ms = join_start.elapsed().as_millis();
+            let mut read = read_published(&key);
+            read.walked = true;
+            read.joined = true;
+            read.walk_ms = joined_ms;
+            read.wait_ms = decide_ms + joined_ms;
+            read
+        }
+    };
+    if let Some(e) = emit {
+        e.emit_read(&read, floor, false);
+    }
+    read
+}
 
-    if let Some(e) = cache.get(&key) {
+/// What a discover call decided to do, decided under the state lock and
+/// executed WITHOUT it (no lock is ever held across a walk).
+enum DiscoveryPlan {
+    /// Stat-valid hit: serve the cached snapshot.
+    Hit(Vec<PathBuf>, Vec<PathBuf>),
+    /// An entry exists but is invalid, and a refresh is already in flight:
+    /// serve the stale snapshot; the refresh lands for a later call.
+    ServeStale(Vec<PathBuf>, Vec<PathBuf>),
+    /// The caller must walk (no entry, or the caller asked to walk inline):
+    /// `floor`/`key` identify the floor, `slot` the single-flight registration.
+    WalkCold {
+        floor: PathBuf,
+        key: PathBuf,
+        slot: std::sync::Arc<WalkSlot>,
+    },
+    /// No entry and a walk is already in flight: join it, serve its result.
+    JoinWalk(std::sync::Arc<WalkSlot>),
+}
+
+/// Decide what a discover call does, under the state lock. `walk_inline`
+/// marks a caller that already runs on a dedicated thread (the startup warm):
+/// an expired entry is refreshed synchronously instead of served stale.
+/// `emit` rides along on a spawned walk so the walk thread can emit its own
+/// background telemetry.
+fn decide_discovery_plan(
+    floor: &Path,
+    key: &Path,
+    ttl: std::time::Duration,
+    walk_inline: bool,
+    emit: Option<&DiscoveryEmit>,
+) -> DiscoveryPlan {
+    let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    let st = guard.get_or_insert_with(DiscoveryState::default);
+
+    if let Some(e) = st.entries.get(key) {
         let stat_start = std::time::Instant::now();
         // Structural freshness: the TTL backstop for markers that APPEARED
         // (mtimes of recorded markers cannot see a new sibling/deep marker).
+        // The floor's own mtime is deliberately NOT checked — on a busy
+        // workspace it moves whenever a top-level entry appears, which
+        // re-entered the walk far more often than every TTL (the pre-recall
+        // gateway hang). Cost, stated: a newly created root/AGENTS.md waits
+        // for the next refresh; content edits are immediate (body cache).
         let structure_ok = e
             .walked_at
             .map(|t| stat_start.duration_since(t) < ttl)
             .unwrap_or(false);
-        let root_ok = mtime_secs(&e.floor).map(|m| m == e.floor_mtime).unwrap_or(false);
         let all_ok = structure_ok
-            && root_ok
             && e.markers
                 .iter()
                 .all(|(p, _, m)| mtime_secs(p).map(|cur| cur == *m).unwrap_or(false));
@@ -994,11 +1277,102 @@ fn discover_floor_cached_with_ttl(
                 s.stat_hits += 1;
                 s.last_stat_millis = stat_millis;
             }
-            return (e.roots.clone(), e.agents_md.clone(), false);
+            return DiscoveryPlan::Hit(e.roots.clone(), e.agents_md.clone());
         }
+
+        // Invalid (expired TTL or a changed marker): serve the stale snapshot
+        // NOW. If no walk is in flight for this floor, kick one — single-
+        // flight means at most one walk per floor at any moment.
+        let stale_roots = e.roots.clone();
+        let stale_agents = e.agents_md.clone();
+        {
+            let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
+            s.stale_serves += 1;
+        }
+        if st.inflight.contains_key(key) {
+            return DiscoveryPlan::ServeStale(stale_roots, stale_agents);
+        }
+        let slot = std::sync::Arc::new(WalkSlot::new());
+        st.inflight
+            .insert(key.to_path_buf(), std::sync::Arc::clone(&slot));
+        if walk_inline {
+            return DiscoveryPlan::WalkCold {
+                floor: floor.to_path_buf(),
+                key: key.to_path_buf(),
+                slot,
+            };
+        }
+        if !spawn_walk_thread(key.to_path_buf(), floor.to_path_buf(), slot, emit.cloned()) {
+            // No walker could be started: drop the registration so later
+            // callers kick their own refresh instead of joining a walk that
+            // never runs. The served-stale snapshot stands until then.
+            slot_complete_and_unregister(key);
+        }
+        return DiscoveryPlan::ServeStale(stale_roots, stale_agents);
     }
 
-    // Miss or invalidated: re-walk.
+    // Cold: no entry.
+    if let Some(slot) = st.inflight.get(key).cloned() {
+        return DiscoveryPlan::JoinWalk(slot);
+    }
+    let slot = std::sync::Arc::new(WalkSlot::new());
+    st.inflight
+        .insert(key.to_path_buf(), std::sync::Arc::clone(&slot));
+    DiscoveryPlan::WalkCold {
+        floor: floor.to_path_buf(),
+        key: key.to_path_buf(),
+        slot,
+    }
+}
+
+/// Spawn the walk on a dedicated thread named for the discovery walks. The
+/// thread publishes under a short lock when it finishes; the caller never
+/// holds a discovery lock here. `background_emit` rides along so the walk
+/// thread emits its own RulesDiscovery event (no turn id, `background: true`)
+/// once the walk publishes.
+fn spawn_walk_thread(
+    key: PathBuf,
+    floor: PathBuf,
+    slot: std::sync::Arc<WalkSlot>,
+    background_emit: Option<DiscoveryEmit>,
+) -> bool {
+    std::thread::Builder::new()
+        .name("rules-discovery-walk".to_string())
+        .spawn(move || {
+            let (walk_ms, roots, agents_md) = walk_and_publish(&floor, &key, &slot);
+            if let Some(emit) = background_emit.as_ref() {
+                emit.emit_background_walk(&floor, walk_ms, roots, agents_md);
+            }
+        })
+        .is_ok()
+}
+
+/// Fail-safe for a refresh kick whose thread could not be started: complete
+/// the slot (a cold joiner wakes and fails open with an empty read) and drop
+/// the registration so later callers re-kick instead of joining a walk that
+/// never runs.
+fn slot_complete_and_unregister(key: &Path) {
+    let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(slot) = guard
+        .as_mut()
+        .and_then(|st| st.inflight.remove(key))
+    {
+        slot.complete();
+    }
+}
+
+/// The walk itself: NO discovery lock is held while it runs. Publishes the
+/// fresh entry under a short lock, completes the slot (waiters wake and read
+/// the entry), then drops the single-flight registration. Returns the walk's
+/// duration and the discovered cardinalities for the walk's own telemetry.
+fn walk_and_publish(
+    floor: &Path,
+    key: &Path,
+    slot: &std::sync::Arc<WalkSlot>,
+) -> (u128, usize, usize) {
+    #[cfg(test)]
+    apply_walk_test_slowdown(floor);
+
     let start = std::time::Instant::now();
     let (roots, markers, agents_md) = walk_floor(floor, MAX_ROOT_SCAN_DEPTH);
     let walk_millis = start.elapsed().as_millis();
@@ -1014,21 +1388,55 @@ fn discover_floor_cached_with_ttl(
             (p, k, m)
         })
         .collect();
-    cache.insert(
-        key.clone(),
-        DiscoveryEntry {
-            floor: key.clone(),
-            floor_mtime: mtime_secs(&key).unwrap_or(0),
-            markers: marker_entries,
-            roots: roots.clone(),
-            agents_md: agents_md.clone(),
-            walked_at: Some(start),
-        },
-    );
-    if cache.len() > DISCOVERY_CACHE_CAPACITY {
-        cache.clear();
+    {
+        let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard.get_or_insert_with(DiscoveryState::default);
+        st.entries.insert(
+            key.to_path_buf(),
+            DiscoveryEntry {
+                markers: marker_entries,
+                roots: roots.clone(),
+                agents_md: agents_md.clone(),
+                walked_at: Some(start),
+            },
+        );
+        if st.entries.len() > DISCOVERY_CACHE_CAPACITY {
+            st.entries.clear();
+        }
     }
-    (roots, agents_md, true)
+    // Complete BEFORE dropping the registration: a caller that races in
+    // between finds either the slot (and joins) or the fresh entry (a hit).
+    slot.complete();
+    let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(st) = guard.as_mut() {
+        st.inflight.remove(key);
+    }
+    (walk_millis, roots.len(), agents_md.len())
+}
+
+/// Read the entry a completed walk published. Unreachable-empty in practice
+/// (the walk publishes BEFORE completing its slot): fail open with no
+/// injection rather than guess.
+fn read_published(key: &Path) -> DiscoveryRead {
+    let guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(st) = guard.as_ref()
+        && let Some(e) = st.entries.get(key)
+    {
+        return DiscoveryRead {
+            roots: e.roots.clone(),
+            agents_md: e.agents_md.clone(),
+            ..DiscoveryRead::default()
+        };
+    }
+    DiscoveryRead::default()
+}
+
+/// The blocking discovery read for a caller that ALREADY runs on a dedicated
+/// thread (the daemon startup warm): an expired entry is refreshed inline
+/// (the walk happens on this thread, off every async worker) instead of being
+/// served stale. A turn racing the warm joins the same single-flight slot.
+fn discover_floor_blocking(floor: &Path) -> DiscoveryRead {
+    discover_floor_core(floor, DISCOVERY_CACHE_TTL, true, None)
 }
 
 /// Warm the discovery cache for one workspace floor.
@@ -1037,14 +1445,16 @@ fn discover_floor_cached_with_ttl(
 /// agent workspace) so the FIRST turn of a fresh pod finds a populated cache
 /// instead of paying the bounded walk. Idempotent and best-effort: a floor
 /// that vanished between config load and the warm is simply skipped, and a
-/// failing walk leaves the cache empty for the turn to fill.
+/// failing walk leaves the cache empty for the turn to fill. The walk runs
+/// HERE, on this dedicated thread; a turn that arrives mid-warm joins the
+/// same single-flight walk instead of starting another.
 pub fn warm_discovery(floor: &Path) {
     if !floor.is_dir() {
         return;
     }
     let start = std::time::Instant::now();
-    let (roots, agents, walked) = discover_floor_cached(floor);
-    if walked {
+    let read = discover_floor_blocking(floor);
+    if read.walked {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load).with_attrs(
@@ -1052,13 +1462,87 @@ pub fn warm_discovery(floor: &Path) {
                     "hook": "rules",
                     "event": "discovery-warm",
                     "floor": floor.display().to_string(),
-                    "roots": roots.len(),
-                    "agents_md": agents.len(),
+                    "roots": read.roots.len(),
+                    "agents_md": read.agents_md.len(),
                     "warm_millis": start.elapsed().as_millis(),
                 })
             ),
             "rules discovery cache warmed at startup"
         );
+    }
+}
+
+// ── Test-only walk seams (never compiled into production) ───────
+
+/// The tests' read entry: the real discovery engine with no telemetry, in
+/// the `(roots, agents_md, walked)` tuple shape the discovery tests
+/// destructure. Production callers use [`discover_floor_core`] directly.
+#[cfg(test)]
+fn discover_floor_read_tuple(floor: &Path, ttl: Duration) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
+    let r = discover_floor_core(floor, ttl, false, None);
+    (r.roots, r.agents_md, r.walked)
+}
+
+/// Test seam: one slow walk for ONE floor, consumed by the walk that runs it.
+/// Lets a test hold a walk "in flight" deterministically instead of racing a
+/// wall clock. Keyed by the exact floor path the test passes.
+#[cfg(test)]
+static WALK_TEST_SLOWDOWN: Mutex<Option<(PathBuf, Duration)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn walk_floor_test_slowdown_set(floor: &Path, d: Duration) {
+    *WALK_TEST_SLOWDOWN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((floor.to_path_buf(), d));
+}
+
+/// Consume the seam: sleeps once when this walk is the one the test slowed.
+#[cfg(test)]
+fn apply_walk_test_slowdown(floor: &Path) {
+    let hit = WALK_TEST_SLOWDOWN
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(|(p, d)| (p == floor, *d))
+        .filter(|(matches, _)| *matches)
+        .map(|(_, d)| d);
+    if let Some(d) = hit {
+        std::thread::sleep(d);
+        *WALK_TEST_SLOWDOWN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+fn discovery_inflight_contains(floor: &Path) -> bool {
+    let key = canon(floor);
+    let guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .as_ref()
+        .map(|st| st.inflight.contains_key(&key))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn discovery_wait_walk_done(floor: &Path, max: Duration) -> bool {
+    let key = canon(floor);
+    let deadline = std::time::Instant::now() + max;
+    loop {
+        {
+            let guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+            if guard
+                .as_ref()
+                .map(|st| !st.inflight.contains_key(&key))
+                .unwrap_or(true)
+            {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1300,7 +1784,7 @@ impl RulesHook {
 
     /// Discover rules across the active scopes and return them ordered
     /// scopes-first (global → workspace → repo), deduped by `name` later.
-    fn discover(&self, ctx: &PromptBuildHookContext) -> Vec<Rule> {
+    fn discover(&self, ctx: &PromptBuildHookContext, agg: &mut DiscoveryAgg) -> Vec<Rule> {
         let mut rules: Vec<Rule> = Vec::new();
 
         // Global scope (absolute path).
@@ -1333,7 +1817,7 @@ impl RulesHook {
         // Repo scope (dynamic, from the working dir of in-play paths first,
         // then the session workspace).
         if self.config.repo_discovery {
-            let repo_roots = self.resolve_repo_roots(ctx);
+            let repo_roots = self.resolve_repo_roots(ctx, agg);
             for root in repo_roots {
                 let rules_root = root.join(".agents").join("rules");
                 if rules_root.is_dir() {
@@ -1351,7 +1835,11 @@ impl RulesHook {
         rules
     }
 
-    fn resolve_repo_roots(&self, ctx: &PromptBuildHookContext) -> Vec<PathBuf> {
+    fn resolve_repo_roots(
+        &self,
+        ctx: &PromptBuildHookContext,
+        agg: &mut DiscoveryAgg,
+    ) -> Vec<PathBuf> {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut roots: Vec<PathBuf> = Vec::new();
 
@@ -1359,11 +1847,15 @@ impl RulesHook {
         let ws = ctx.workspace();
         // Fast path: the bounded, mtime-cached walker finds every candidate
         // repo root below the workspace floor WITHOUT a full tree walk, and
-        // stats-only on unchanged turns.
-        let (walked_roots, _agents, _walked) = discover_floor_cached(ws);
-        for root in walked_roots {
+        // stats-only on unchanged turns. The read's telemetry (cache/walk
+        // outcome, blocked time) rides the turn's observer when one is
+        // attached, and aggregates into the build's DiscoveryAgg.
+        let emit = DiscoveryEmit::from_ctx(ctx);
+        let read = discover_floor_core(ws, DISCOVERY_CACHE_TTL, false, emit.as_ref());
+        agg.absorb(&read);
+        for root in &read.roots {
             if seen.insert(root.clone()) {
-                roots.push(root);
+                roots.push(root.clone());
             }
         }
         // Fallback: git rev-parse for the workspace itself (covers a floor
@@ -1711,13 +2203,18 @@ impl RulesHook {
     /// ROOT `AGENTS.md` is the engine bootstrap file and is never re-listed.
     /// Discovered files are deduped by canonicalised path so a repo root that
     /// coincides with the workspace floor is not listed twice.
-    fn discover_agents_md(&self, ctx: &PromptBuildHookContext) -> Vec<AgentsMd> {
+    fn discover_agents_md(
+        &self,
+        ctx: &PromptBuildHookContext,
+        agg: &mut DiscoveryAgg,
+    ) -> Vec<AgentsMd> {
         let roots = if self.config.repo_discovery {
-            self.resolve_repo_roots(ctx)
+            self.resolve_repo_roots(ctx, agg)
         } else {
             Vec::new()
         };
-        self.discover_agents_md_from_roots(roots, ctx.workspace())
+        let emit = DiscoveryEmit::from_ctx(ctx);
+        self.discover_agents_md_from_roots(roots, ctx.workspace(), agg, emit.as_ref())
     }
 
     /// The deterministic part of AGENTS.md discovery: given the resolved repo
@@ -1725,7 +2222,13 @@ impl RulesHook {
     /// from [`Self::discover_agents_md`] so the classification law (repo-first,
     /// deepest-first, canonical dedup) is unit-testable without the
     /// process-global in-play registry.
-    fn discover_agents_md_from_roots(&self, roots: Vec<PathBuf>, ws: &Path) -> Vec<AgentsMd> {
+    fn discover_agents_md_from_roots(
+        &self,
+        roots: Vec<PathBuf>,
+        ws: &Path,
+        agg: &mut DiscoveryAgg,
+        emit: Option<&DiscoveryEmit>,
+    ) -> Vec<AgentsMd> {
         let mut out: Vec<AgentsMd> = Vec::new();
         // Dedupe by CANONICALISED path: a repo root from `git rev-parse` is
         // canonical (macOS `/var` → `/private/var`), while the workspace path
@@ -1737,7 +2240,9 @@ impl RulesHook {
         // mtime-cached walk the root finder uses — no second full scan here.
         // `is_root` is recomputed per path relative to a resolved repo root or
         // the workspace floor below.
-        let (_floor_roots, floor_agents, _walked) = discover_floor_cached(ws);
+        let floor_agents = discover_floor_core(ws, DISCOVERY_CACHE_TTL, false, emit);
+        agg.absorb(&floor_agents);
+        let floor_agents = floor_agents.agents_md;
         let ws_canon = canon(ws);
         // Canonicalise each discovered AGENTS.md ONCE (not per repo root): the
         // filter below then does pure path-prefix comparisons, so a workspace
@@ -1884,8 +2389,12 @@ impl RulesHook {
     ///   it contributes an index entry with its folder description.
     ///
     /// Returns the block text and the count of root bodies delivered.
-    fn build_agents_md_block(&self, ctx: &PromptBuildHookContext) -> (String, usize) {
-        let agents = self.discover_agents_md(ctx);
+    fn build_agents_md_block(
+        &self,
+        ctx: &PromptBuildHookContext,
+        agg: &mut DiscoveryAgg,
+    ) -> (String, usize) {
+        let agents = self.discover_agents_md(ctx, agg);
         if agents.is_empty() {
             return (String::new(), 0);
         }
@@ -2049,12 +2558,22 @@ impl RulesHook {
     fn build_block(
         &self,
         ctx: &PromptBuildHookContext,
-    ) -> (String, usize, usize, usize, usize, usize, bool) {
-        let rules = self.dedup_by_name(self.discover(ctx));
+    ) -> (
+        String,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        bool,
+        DiscoveryAgg,
+    ) {
+        let mut discovery = DiscoveryAgg::default();
+        let rules = self.dedup_by_name(self.discover(ctx, &mut discovery));
         let manifest = self.render_manifest(&rules);
         let (attach, attached_count, attached_chars) =
             self.build_attach_block(&rules, ctx.alias(), ctx.session_id());
-        let (agents_md_block, _agents_delivered) = self.build_agents_md_block(ctx);
+        let (agents_md_block, _agents_delivered) = self.build_agents_md_block(ctx, &mut discovery);
 
         // Budget the manifest + core block (head-truncate with a note). The
         // `<instructions>` block must STAY well-formed even when truncated: cut
@@ -2111,6 +2630,7 @@ impl RulesHook {
             manifest.len(),
             agents_md_block.len(),
             manifest_truncated,
+            discovery,
         )
     }
 }
@@ -2206,6 +2726,7 @@ impl HookHandler for RulesHook {
         prompt: String,
     ) -> HookResult<String> {
         self.record_turn(ctx);
+        let build_start = std::time::Instant::now();
         let (
             block,
             manifest_count,
@@ -2214,11 +2735,62 @@ impl HookHandler for RulesHook {
             manifest_chars,
             agents_md_chars,
             manifest_truncated,
+            discovery,
         ) = self.build_block(ctx);
+        let build_duration = build_start.elapsed();
         let injected_chars = block.len();
         let stats = DiscoveryStats::snapshot();
         let (prompt_memo_hits, prompt_memo_misses) =
             crate::agent::prompt_memo::prompt_memo_stats();
+
+        // The rules.hook observer event: the hook's own span under the turn's
+        // gen_ai.agent.invoke (the same nesting memory.store/memory.recall
+        // get), carrying the build's size, budget and discovery outcome.
+        // Emitted through the turn's observer when the prompt-build site
+        // attached one; hooks must never fail on telemetry.
+        if let Some(observer) = ctx.observer() {
+            observer.record_event(&ObserverEvent::RulesHook {
+                alias: ctx.alias().to_string(),
+                turn_id: Some(ctx.turn_id().to_string()),
+                duration: build_duration,
+                injected_chars,
+                manifest_count,
+                attached_count,
+                discovery_cache_hit: discovery.all_cache_hits(),
+                discovery_walked: discovery.walks > 0,
+                discovery_walk_ms: u64::try_from(discovery.walk_ms).unwrap_or(u64::MAX),
+                discovery_wait_ms: u64::try_from(discovery.wait_ms).unwrap_or(u64::MAX),
+                discovery_stale_served: discovery.stale_serves > 0,
+            });
+        }
+
+        // The prod-visible row. The non-verbose fmt floor is
+        // zeroclaw_log_event=warn (crates/zeroclaw-log/src/subscriber.rs), so
+        // the INFO row below never reached the container stream — the rules
+        // leg was dark in prod exactly like the pre-v43 audit leg. This WARN
+        // twin (Action::Note keeps it out of any observer-bridge projection)
+        // carries the per-turn fields the after-proof reads.
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Agent)
+                .with_attrs(::serde_json::json!({
+                    "hook": "rules",
+                    "alias": ctx.alias(),
+                    "turn_id": ctx.turn_id(),
+                    "duration_ms": build_duration.as_millis(),
+                    "injected_chars": injected_chars,
+                    "manifest_count": manifest_count,
+                    "attached_count": attached_count,
+                    "discovery_cache_hit": discovery.all_cache_hits(),
+                    "discovery_walked": discovery.walks > 0,
+                    "discovery_walk_ms": discovery.walk_ms,
+                    "discovery_wait_ms": discovery.wait_ms,
+                    "discovery_stale_served": discovery.stale_serves > 0,
+                })),
+            "rules.hook"
+        );
+
         if !block.is_empty() {
             ::zeroclaw_log::record!(
                 INFO,
@@ -2238,6 +2810,7 @@ impl HookHandler for RulesHook {
                         "discovery_stat_hits": stats.stat_hits,
                         "discovery_walks": stats.walks,
                         "discovery_walk_millis": stats.walk_millis,
+                        "discovery_stale_serves": stats.stale_serves,
                         "discovery_last_stat_millis": stats.last_stat_millis,
                         "body_cache_hits": stats.body_hits,
                         "body_cache_misses": stats.body_misses,
@@ -2365,6 +2938,8 @@ fn log_once(condition: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observability::{Observer, ObserverEvent};
+    use crate::observability::traits::ObserverMetric;
 
     #[test]
     fn scan_rules_dir_does_not_follow_symlink_dirs() {
@@ -2986,7 +3561,8 @@ mod tests {
         // The `director` replica of the workspace model the prompt build uses:
         // the workspace is `ws`, the in-play path is relative.
         let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess", "turn-1");
-        let roots = hook.resolve_repo_roots(&ctx);
+        let mut discovery = DiscoveryAgg::default();
+        let roots = hook.resolve_repo_roots(&ctx, &mut discovery);
         // git resolves the repo root canonically (macOS `/var` → `/private/var`),
         // so compare canonicalized.
         let expected = repo.canonicalize().unwrap_or(repo.clone());
@@ -3097,7 +3673,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
         std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
 
-        let (roots1, agents1, walked1) = discover_floor_cached(&dir);
+        let (roots1, agents1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         assert!(walked1, "first call walks");
         assert!(
             roots1.iter().any(|r| r.ends_with("repo")),
@@ -3105,12 +3681,14 @@ mod tests {
         );
 
         // Second call: stat-only cache hit.
-        let (roots2, agents2, walked2) = discover_floor_cached(&dir);
+        let (roots2, agents2, walked2) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         assert!(!walked2, "unchanged tree → stat-only cache hit, no re-walk");
         assert_eq!(roots1, roots2, "cached roots match the first walk");
         assert_eq!(agents1, agents2, "cached AGENTS.md set matches");
 
-        // Changing an EXISTING marker's mtime invalidates the cache → re-walk.
+        // Changing an EXISTING marker's mtime invalidates the cache → the
+        // stale snapshot is SERVED and a refresh walk is kicked in the
+        // background (stale-while-revalidate: a turn never waits on a walk).
         // Set the marker to a deterministically older mtime (avoids second-
         // granularity flakiness of a same-second content write).
         std::fs::write(dir.join("repo").join("AGENTS.md"), "law v2\n").unwrap();
@@ -3122,8 +3700,21 @@ mod tests {
             let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
             f.set_modified(older).unwrap();
         }
-        let (_roots3, _agents3, walked3) = discover_floor_cached(&dir);
-        assert!(walked3, "a changed marker (AGENTS.md mtime) invalidates → re-walk");
+        let (_roots3, _agents3, walked3) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(
+            !walked3,
+            "a changed marker invalidates → stale served, refresh kicked (no inline walk)"
+        );
+        assert!(
+            discovery_wait_walk_done(&dir, std::time::Duration::from_secs(5)),
+            "the kicked background refresh completes"
+        );
+        let (roots4, _agents4, walked4) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(!walked4, "the refreshed entry is a stat-only hit");
+        assert!(
+            roots4 == roots1,
+            "the refresh re-found the same repo roots; got {roots4:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3138,7 +3729,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("nested")).unwrap();
         std::fs::write(dir.join("nested").join("keep"), "x").unwrap();
 
-        let (roots1, agents1, walked1) = discover_floor_cached_with_ttl(&dir, DISCOVERY_CACHE_TTL);
+        let (roots1, agents1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         assert!(walked1, "first call walks");
         assert!(roots1.is_empty(), "no repo yet: {roots1:?}");
         assert!(agents1.is_empty(), "no AGENTS.md yet: {agents1:?}");
@@ -3149,20 +3740,36 @@ mod tests {
 
         // Within the TTL the cached view is served (documented bounded staleness).
         let (_r, agents_within_ttl, walked_within_ttl) =
-            discover_floor_cached_with_ttl(&dir, DISCOVERY_CACHE_TTL);
+            discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         assert!(!walked_within_ttl, "within the TTL: stat-only, no re-walk");
         assert!(
             agents_within_ttl.is_empty(),
             "bounded staleness: the new marker is not seen inside the TTL window"
         );
 
-        // Once the TTL elapses the structural re-walk finds it.
-        let (_r2, agents_after_ttl, walked_after_ttl) =
-            discover_floor_cached_with_ttl(&dir, std::time::Duration::ZERO);
-        assert!(walked_after_ttl, "TTL elapsed → structural re-walk");
+        // Once the TTL elapses the stale snapshot is SERVED and a structural
+        // refresh walk is kicked in the background; the next call sees the
+        // refreshed markers.
+        let (_r2, agents_served_stale, walked_after_ttl) =
+            discover_floor_read_tuple(&dir, std::time::Duration::ZERO);
+        assert!(
+            !walked_after_ttl,
+            "TTL elapsed → stale-while-revalidate: the snapshot is served, the refresh is kicked"
+        );
+        assert!(
+            agents_served_stale.is_empty(),
+            "the served snapshot is the pre-appearance view"
+        );
+        assert!(
+            discovery_wait_walk_done(&dir, std::time::Duration::from_secs(5)),
+            "the kicked background refresh completes"
+        );
+        let (_r3, agents_after_ttl, walked_after_refresh) =
+            discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(!walked_after_refresh, "the refreshed entry is a stat-only hit");
         assert!(
             agents_after_ttl.iter().any(|p| p.ends_with("nested/AGENTS.md")),
-            "the marker that appeared is discovered after the TTL; got {agents_after_ttl:?}"
+            "the marker that appeared is discovered after the refresh; got {agents_after_ttl:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3178,13 +3785,435 @@ mod tests {
 
         warm_discovery(&dir);
 
-        let (roots, agents, walked) = discover_floor_cached(&dir);
+        let (roots, agents, walked) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         assert!(!walked, "after warm-up the turn is a stat-only hit (no walk)");
         assert!(roots.iter().any(|r| r.ends_with("repo")), "warm found the repo");
         assert!(agents.iter().any(|p| p.ends_with("AGENTS.md")), "warm indexed AGENTS.md");
 
         // A missing floor is a no-op, never a panic.
         warm_discovery(&dir.join("does-not-exist"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Discovery walk concurrency (stale-while-revalidate / single-flight)
+    // ── The rules-discovery-walk fix's behavior boundary: a turn NEVER waits
+    // ── on a walk, and the discovery state lock is NEVER held across one.
+
+    #[test]
+    fn discovery_stale_while_revalidate_serves_snapshot_then_refresh_lands() {
+        // After the structural TTL expires the cached snapshot is SERVED
+        // immediately and the refresh is kicked in the background; the NEXT
+        // call sees the refreshed markers.
+        let dir = std::env::temp_dir().join(format!("zc-swr-c-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
+        std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
+
+        let (roots1, _a1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(walked1, "first call walks (the cold path still delivers)");
+        assert!(roots1.iter().any(|r| r.ends_with("repo")));
+
+        // A NEW repo appears — invisible to the recorded markers' mtimes.
+        std::fs::create_dir_all(dir.join("repo2").join(".agents").join("rules")).unwrap();
+        std::fs::write(dir.join("repo2").join("AGENTS.md"), "law2\n").unwrap();
+
+        // TTL forced to ZERO: the entry is structurally expired. The call must
+        // SERVE the cached snapshot and kick the refresh in the background.
+        let (stale_roots, _sa, walked_stale) =
+            discover_floor_read_tuple(&dir, std::time::Duration::ZERO);
+        assert!(
+            !walked_stale,
+            "SWR: an expired entry is served without an inline walk"
+        );
+        assert!(
+            !stale_roots.iter().any(|r| r.ends_with("repo2")),
+            "the stale snapshot is served while the refresh runs; got {stale_roots:?}"
+        );
+
+        assert!(
+            discovery_wait_walk_done(&dir, std::time::Duration::from_secs(5)),
+            "the kicked background refresh completes"
+        );
+        let (roots2, _a2, walked2) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(!walked2, "the refreshed entry is a stat-only hit");
+        assert!(
+            roots2.iter().any(|r| r.ends_with("repo2")),
+            "the next call sees the refreshed markers; got {roots2:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_stale_serve_does_not_block_while_refresh_walk_runs() {
+        // A caller whose entry went stale returns the STALE snapshot at once
+        // while the refresh walk runs in the background; a concurrent caller
+        // inside the flight window is served the same way (single-flight — no
+        // second walk, no block).
+        let dir = std::env::temp_dir().join(format!("zc-swr-a-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
+        std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
+
+        let (roots1, _a1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(walked1, "first call walks");
+        assert!(roots1.iter().any(|r| r.ends_with("repo")));
+
+        std::fs::create_dir_all(dir.join("repo2").join(".agents").join("rules")).unwrap();
+        walk_floor_test_slowdown_set(&dir, std::time::Duration::from_millis(400));
+
+        // Caller 1: must return the STALE snapshot while the background
+        // refresh runs — never wait for the walk. The kick registers the
+        // slot before returning, so the in-flight premise holds without
+        // polling.
+        let (r1, _a1, walked1s) = discover_floor_read_tuple(&dir, std::time::Duration::ZERO);
+        assert!(!walked1s, "stale serve, not an inline walk");
+        assert!(
+            !r1.iter().any(|r| r.ends_with("repo2")),
+            "the stale snapshot is served while the refresh runs; got {r1:?}"
+        );
+        assert!(
+            discovery_inflight_contains(&dir),
+            "the refresh is STILL in flight: the caller did not block on it"
+        );
+
+        // A second caller inside the flight window is served stale too.
+        let (r2, _a2, walked2) = discover_floor_read_tuple(&dir, std::time::Duration::ZERO);
+        assert!(
+            !walked2,
+            "concurrent caller: stale serve, no block, no second walk"
+        );
+        assert!(!r2.iter().any(|r| r.ends_with("repo2")));
+
+        assert!(
+            discovery_wait_walk_done(&dir, std::time::Duration::from_secs(5)),
+            "the refresh completes"
+        );
+        let (r3, _a3, _w3) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        assert!(
+            r3.iter().any(|r| r.ends_with("repo2")),
+            "the refresh landed for later callers; got {r3:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_cached_hit_answers_while_another_floor_walk_runs() {
+        // The discovery state lock must never be held across a walk: a cached
+        // hit for floor B answers while floor A's walk is in flight.
+        let dir_a = std::env::temp_dir().join(format!("zc-swr-b-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("zc-swr-b-b-{}", std::process::id()));
+        std::fs::create_dir_all(dir_a.join("repo-a").join(".agents").join("rules")).unwrap();
+        std::fs::write(dir_a.join("repo-a").join("AGENTS.md"), "law-a\n").unwrap();
+        std::fs::create_dir_all(dir_b.join("repo-b").join(".agents").join("rules")).unwrap();
+
+        warm_discovery(&dir_a); // A: cached (a real walk happened).
+        warm_discovery(&dir_b); // B: cached through the synchronous warm path.
+
+        // Invalidate A's recorded marker and slow its refresh walk: the next
+        // A read serves stale and KICKS the walk, returning with the slot
+        // registered — so the in-flight premise holds without any polling.
+        {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir_a.join("repo-a").join("AGENTS.md"));
+            if let Ok(f) = f {
+                let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+                f.set_modified(older).unwrap();
+            }
+        }
+        walk_floor_test_slowdown_set(&dir_a, std::time::Duration::from_millis(400));
+        let (_stale_roots, _stale_agents, stale_walked) = discover_floor_read_tuple(&dir_a, DISCOVERY_CACHE_TTL);
+        assert!(
+            !stale_walked,
+            "A's invalidated read serves stale (the walk is kicked, not run inline)"
+        );
+        assert!(
+            discovery_inflight_contains(&dir_a),
+            "premise: floor A's walk is in flight"
+        );
+
+        // B's cached hit must answer while A's walk is still running.
+        let (roots_b, _ab, walked_b) = discover_floor_read_tuple(&dir_b, DISCOVERY_CACHE_TTL);
+        assert!(!walked_b, "B is a stat-only hit");
+        assert!(
+            roots_b.iter().any(|r| r.ends_with("repo-b")),
+            "B answers from its cache; got {roots_b:?}"
+        );
+        assert!(
+            discovery_inflight_contains(&dir_a),
+            "A's walk was still in flight when B answered: the lock is not held across a walk"
+        );
+
+        assert!(
+            discovery_wait_walk_done(&dir_a, std::time::Duration::from_secs(5)),
+            "A's refresh completes"
+        );
+        let (roots_a, _aa, walked_a) = discover_floor_read_tuple(&dir_a, DISCOVERY_CACHE_TTL);
+        assert!(!walked_a, "A's refreshed entry is a stat-only hit");
+        assert!(roots_a.iter().any(|r| r.ends_with("repo-a")));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    // ── Rules-hook OTel instrumentation (the dark-gap scope, Dec 21) ──
+
+    /// Records every observer event the rules hook emits, for field
+    /// assertions. Observers receive clones; the hook must never see a
+    /// failure from recording.
+    #[derive(Default)]
+    struct RecordingObserver(std::sync::Mutex<Vec<ObserverEvent>>);
+
+    impl RecordingObserver {
+        fn events(&self) -> Vec<ObserverEvent> {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+    }
+
+    impl Observer for RecordingObserver {
+        fn record_event(&self, event: &ObserverEvent) {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event.clone());
+        }
+
+        fn record_metric(&self, _metric: &ObserverMetric) {}
+
+        fn name(&self) -> &str {
+            "recording-rules-test"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn instr_workspace(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
+        std::fs::write(
+            dir.join("repo")
+                .join(".agents")
+                .join("rules")
+                .join("instr-rule.md"),
+            "---\nname: instr-rule\ndescription: instrumentation probe rule\ncore: true\n---\n<!-- core -->\nInstrumented law.\n<!-- core -->\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn rules_hook_emits_observer_events_with_discovery_fields() {
+        // The rules.hook / rules.discovery telemetry contract: the hook emits
+        // one RulesHook event per prompt build (child-of-turn fields set) and
+        // one RulesDiscovery event per discovery read, with the walk/cache
+        // outcome and the blocked-time fields.
+        let dir = instr_workspace("zc-rules-otel");
+        let obs = std::sync::Arc::new(RecordingObserver::default());
+        let hook = RulesHook::new(RulesHookConfig {
+            enabled: true,
+            global_dir: String::new(),
+            workspace_dir: ".agents/rules".to_string(),
+            repo_discovery: true,
+            ..RulesHookConfig::default()
+        });
+
+        let ctx1 = PromptBuildHookContext::new("instr-agent", dir.clone(), "sess-1", "turn-1")
+            .with_observer(obs.clone());
+        match hook
+            .before_prompt_build_with_context(&ctx1, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(_) => {}
+            HookResult::Cancel(_) => panic!("rules hook must continue"),
+        }
+
+        let events = obs.events();
+        let hook_events: Vec<&ObserverEvent> = events
+            .iter()
+            .filter(|e| matches!(e, ObserverEvent::RulesHook { .. }))
+            .collect();
+        assert!(
+            !hook_events.is_empty(),
+            "the prompt build must emit a RulesHook event; got {events:?}"
+        );
+        let first = hook_events[0];
+        let ObserverEvent::RulesHook {
+            alias,
+            turn_id,
+            duration,
+            injected_chars,
+            manifest_count,
+            attached_count: _,
+            discovery_cache_hit,
+            discovery_walked,
+            ..
+        } = first
+        else {
+            unreachable!()
+        };
+        assert_eq!(alias, "instr-agent");
+        assert_eq!(turn_id.as_deref(), Some("turn-1"));
+        assert!(*duration > std::time::Duration::ZERO, "the build measured its duration");
+        assert!(*injected_chars > 0, "the rules block was injected");
+        assert!(*manifest_count >= 1, "the manifest lists the probe rule");
+        assert!(
+            !*discovery_cache_hit,
+            "the first build's discovery walked (cold)"
+        );
+        assert!(*discovery_walked, "the first build's read walked");
+
+        let discovery_events: Vec<&ObserverEvent> = events
+            .iter()
+            .filter(|e| matches!(e, ObserverEvent::RulesDiscovery { .. }))
+            .collect();
+        assert!(
+            !discovery_events.is_empty(),
+            "the build must emit RulesDiscovery events per read"
+        );
+        assert!(
+            discovery_events.iter().any(|e| matches!(
+                e,
+                ObserverEvent::RulesDiscovery {
+                    walked: true,
+                    background: false,
+                    ..
+                }
+            )),
+            "the first build's substantive read reports its walk"
+        );
+        assert!(
+            discovery_events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    ObserverEvent::RulesDiscovery {
+                        background: false,
+                        ..
+                    }
+                ))
+                .all(|e| matches!(
+                    e,
+                    ObserverEvent::RulesDiscovery {
+                        turn_id: Some(_),
+                        ..
+                    }
+                )),
+            "turn-path discovery events carry the turn id"
+        );
+
+        // Second turn: the discovery cache is warm — stat-only hit, no walk.
+        let ctx2 = PromptBuildHookContext::new("instr-agent", dir.clone(), "sess-1", "turn-2")
+            .with_observer(obs.clone());
+        match hook
+            .before_prompt_build_with_context(&ctx2, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(_) => {}
+            HookResult::Cancel(_) => panic!("rules hook must continue"),
+        }
+        let events2 = obs.events();
+        let hook2: Vec<&ObserverEvent> = events2
+            .iter()
+            .filter(|e| matches!(e, ObserverEvent::RulesHook { .. }))
+            .collect();
+        assert!(
+            hook2.len() >= 2,
+            "the second build emits its own RulesHook event"
+        );
+        let ObserverEvent::RulesHook {
+            turn_id: turn2,
+            discovery_cache_hit: hit2,
+            discovery_walked: walked2,
+            ..
+        } = hook2[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!(turn2.as_deref(), Some("turn-2"));
+        assert!(*hit2, "the warm build's reads are stat-only cache hits");
+        assert!(!*walked2, "the warm build walked nothing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rules_background_refresh_emits_its_own_discovery_event() {
+        // The stale-while-revalidate refresh walk runs on its own thread with
+        // no turn of its own: it emits a RulesDiscovery event with
+        // turn_id=None and background=true, carrying the walk's real timings.
+        let dir = instr_workspace("zc-rules-otel-bg");
+        let obs = std::sync::Arc::new(RecordingObserver::default());
+        let hook = RulesHook::new(RulesHookConfig {
+            enabled: true,
+            global_dir: String::new(),
+            workspace_dir: ".agents/rules".to_string(),
+            repo_discovery: true,
+            ..RulesHookConfig::default()
+        });
+
+        let ctx1 = PromptBuildHookContext::new("instr-agent", dir.clone(), "sess-1", "turn-1")
+            .with_observer(obs.clone());
+        let _ = hook
+            .before_prompt_build_with_context(&ctx1, "SYSTEM".to_string())
+            .await;
+
+        // Invalidate a recorded marker's mtime, then slow the refresh walk so
+        // it is observably in flight.
+        {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.join("repo").join("AGENTS.md"))
+                .unwrap();
+            let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            f.set_modified(older).unwrap();
+        }
+        walk_floor_test_slowdown_set(&dir, std::time::Duration::from_millis(400));
+
+        let ctx2 = PromptBuildHookContext::new("instr-agent", dir.clone(), "sess-1", "turn-2")
+            .with_observer(obs.clone());
+        let _ = hook
+            .before_prompt_build_with_context(&ctx2, "SYSTEM".to_string())
+            .await;
+
+        // The background walk (slow) must publish its own event.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut background_event = None;
+        while std::time::Instant::now() < deadline {
+            let events = obs.events();
+            if let Some(e) = events.iter().find(|e| matches!(
+                e,
+                ObserverEvent::RulesDiscovery {
+                    background: true,
+                    ..
+                }
+            )) {
+                background_event = Some(e.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let e =
+            background_event.expect("the background refresh emits its own RulesDiscovery event");
+        let ObserverEvent::RulesDiscovery {
+            turn_id,
+            background,
+            walked,
+            cache_hit,
+            roots,
+            ..
+        } = &e
+        else {
+            unreachable!()
+        };
+        assert!(*background, "emitted by the walk thread");
+        assert!(turn_id.is_none(), "the background walk has no turn id");
+        assert!(*walked, "the background event reports the walk");
+        assert!(!*cache_hit, "a walk is not a cache hit");
+        assert!(*roots >= 1, "the walk found the repo");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3411,7 +4440,7 @@ mod tests {
             ..RulesHookConfig::default()
         });
         let ctx = PromptBuildHookContext::new("director", dir.clone(), "sess-budget", "turn-1");
-        let (block, _count, _ac, _ac_chars, _manifest_chars, agents_md_chars, _truncated) =
+        let (block, _count, _ac, _ac_chars, _manifest_chars, agents_md_chars, _truncated, _d) =
             hook.build_block(&ctx);
 
         assert!(
@@ -3469,18 +4498,19 @@ mod tests {
         // First walk (cold) — the discovery-fix must NOT scan .cargo/.cache/
         // .git internals, but DOES build the manifest in one bounded pass.
         let t0 = std::time::Instant::now();
-        let (roots1, agents1, walked1) = discover_floor_cached(&dir);
+        let (roots1, agents1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         let first_walk = t0.elapsed();
         assert!(walked1, "first call walks");
         assert!(roots1.iter().any(|r| r.ends_with("repo")), "nested repo found");
 
         // Stat-only turn (unchanged).
         let t0 = std::time::Instant::now();
-        let (_r2, _a2, walked2) = discover_floor_cached(&dir);
+        let (_r2, _a2, walked2) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         let stat_only = t0.elapsed();
         assert!(!walked2, "unchanged → stat-only");
 
-        // mtime-changed turn (a marker changed) → re-walk.
+        // mtime-changed turn (a marker changed) → the stale snapshot is
+        // served (fast) and the re-walk runs in the background.
         let f = std::fs::File::options()
             .write(true)
             .open(dir.join("repo").join("AGENTS.md"))
@@ -3488,15 +4518,22 @@ mod tests {
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
             .unwrap();
         let t0 = std::time::Instant::now();
-        let (_r3, _a3, walked3) = discover_floor_cached(&dir);
-        let changed_turn = t0.elapsed();
-        assert!(walked3, "changed marker → re-walk");
+        let (_r3, _a3, walked3) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
+        let stale_serve = t0.elapsed();
+        assert!(!walked3, "changed marker → stale serve, refresh kicked");
+        assert!(
+            discovery_wait_walk_done(&dir, std::time::Duration::from_secs(30)),
+            "the background refresh completes"
+        );
 
         let stats = DiscoveryStats::snapshot();
         eprintln!("\n=== discovery timing report ===");
         eprintln!("first walk:        {:?}  (agents_md files: {})", first_walk, agents1.len());
         eprintln!("stat-only turn:    {:?}  (cache hit, no traversal)", stat_only);
-        eprintln!("mtime-changed turn:{:?}  (re-walk)", changed_turn);
+        eprintln!(
+            "stale-serve turn:  {:?}  (SWR; the re-walk ran in the background)",
+            stale_serve
+        );
         eprintln!(
             "cumulative: walks={} stat_hits={} walk_millis={} last_stat_millis={}",
             stats.walks, stats.stat_hits, stats.walk_millis, stats.last_stat_millis
@@ -3534,7 +4571,7 @@ mod tests {
         });
 
         let ctx = PromptBuildHookContext::new("director", repo.clone(), "sess-cap", "turn-1");
-        let (block, _count, _ac, _ac_chars, _manifest_chars, agents_md_chars, _truncated) =
+        let (block, _count, _ac, _ac_chars, _manifest_chars, agents_md_chars, _truncated, _d) =
             hook.build_block(&ctx);
 
         // The delivered AGENTS.md block is bounded by the 12k cap (plus heading
@@ -3663,8 +4700,16 @@ mod tests {
         });
 
         let ctx = PromptBuildHookContext::new("director", repo.clone(), "sess-acct", "turn-1");
-        let (block, _count, _ac, _ac_chars, manifest_chars, agents_md_chars, manifest_truncated) =
-            hook.build_block(&ctx);
+        let (
+            block,
+            _count,
+            _ac,
+            _ac_chars,
+            manifest_chars,
+            agents_md_chars,
+            manifest_truncated,
+            _d,
+        ) = hook.build_block(&ctx);
 
         // The AGENTS.md body WAS delivered (once-per-session root) …
         assert!(
@@ -3716,7 +4761,8 @@ mod tests {
             ..RulesHookConfig::default()
         });
         let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess", "turn-1");
-        let agents = hook.discover_agents_md(&ctx);
+        let mut discovery = DiscoveryAgg::default();
+        let agents = hook.discover_agents_md(&ctx, &mut discovery);
         assert_eq!(
             agents.len(),
             1,
@@ -3769,7 +4815,9 @@ mod tests {
         });
 
         // Both roots resolved (workspace floor + the inner git repo).
-        let agents = hook.discover_agents_md_from_roots(vec![ws.clone(), repo.clone()], &ws);
+        let mut discovery = DiscoveryAgg::default();
+        let agents =
+            hook.discover_agents_md_from_roots(vec![ws.clone(), repo.clone()], &ws, &mut discovery, None);
         // The repo-root AGENTS.md must be classified as a repo root.
         let root = agents
             .iter()
