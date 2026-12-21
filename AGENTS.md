@@ -32,6 +32,7 @@ Prefer borrowed config, getters, resolver closures over live config, on-demand m
 8. Use a non-`master` branch, open a PR to `master`, and never push directly to `master`.
 9. Use conventional commits and the full PR template. Prefer small PRs and do not add bot or AI attribution footers.
 10. Declare stacked work with `Depends on #...` and replacement work with `Supersedes #...`.
+11. A process-global lock (`std::sync`/parking_lot) guards map operations only and never I/O (the hotpath stall class: `scripts/ci/hotpath_blocking_lock_gate.py` freezes the shape in CI); unbounded synchronous filesystem work runs on a dedicated thread behind stale-while-revalidate; prompt-build hook handlers run off the async workers behind a fail-open budget (the other per-turn phases — tool loop, memory pass — carry their time budgets as they land); a new hook or prompt-build step ships with a non-blocking test proving it cannot starve the runtime.
 
 Subagents must set their working directory to the repository root before shell or filesystem work. Do not assume an inherited working directory.
 
