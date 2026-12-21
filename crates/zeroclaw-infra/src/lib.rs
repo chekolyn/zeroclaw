@@ -1,9 +1,11 @@
-//! Channel infrastructure: session backends, debouncing, and stall watchdog.
+//! Channel infrastructure: session backends, debouncing, the stall watchdog,
+//! and the watched-snapshot filesystem abstraction.
 //! These are cross-cutting utilities used by multiple channel implementations.
 
 pub mod acp_session_store;
 pub mod conversation_owners;
 pub mod debounce;
+pub mod fsnapshot;
 pub mod net_guard;
 pub mod session_backend;
 pub mod session_queue;

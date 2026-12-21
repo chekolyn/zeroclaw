@@ -694,6 +694,11 @@ impl Observer for OtelObserver {
                 discovery_walk_ms,
                 discovery_wait_ms,
                 discovery_stale_served,
+                snapshot_revision,
+                render_memo_hit,
+                render_memo_hits,
+                render_memo_misses,
+                snapshot_mode,
             } => {
                 // The rules hook's own span, a child of the turn's
                 // gen_ai.agent.invoke (the same nesting memory.store/recall
@@ -718,6 +723,11 @@ impl Observer for OtelObserver {
                     KeyValue::new("discovery_walk_ms", *discovery_walk_ms as i64),
                     KeyValue::new("discovery_wait_ms", *discovery_wait_ms as i64),
                     KeyValue::new("discovery_stale_served", *discovery_stale_served),
+                    KeyValue::new("snapshot_revision", *snapshot_revision as i64),
+                    KeyValue::new("render_memo_hit", *render_memo_hit),
+                    KeyValue::new("render_memo_hits", *render_memo_hits as i64),
+                    KeyValue::new("render_memo_misses", *render_memo_misses as i64),
+                    KeyValue::new("snapshot_mode", snapshot_mode.clone()),
                 ];
                 let parent_cx = self.parent_cx_for(turn_id.as_deref());
                 let mut span = tracer.build_with_context(
@@ -744,6 +754,8 @@ impl Observer for OtelObserver {
                 stale_served,
                 walk_truncated,
                 visited_entries,
+                snapshot_revision,
+                snapshot_mode,
             } => {
                 // One discovery read: on the stat-only hit path AND on a
                 // walk, so the lock-wait time is recorded explicitly on every
@@ -770,6 +782,8 @@ impl Observer for OtelObserver {
                     KeyValue::new("stale_served", *stale_served),
                     KeyValue::new("walk_truncated", *walk_truncated),
                     KeyValue::new("walk_visited_entries", *visited_entries as i64),
+                    KeyValue::new("snapshot_revision", *snapshot_revision as i64),
+                    KeyValue::new("snapshot_mode", snapshot_mode.clone()),
                 ];
                 let parent_cx = if *background {
                     // No turn context exists on the walk thread: a root span.
@@ -1800,6 +1814,11 @@ mod tests {
             discovery_walk_ms: 4,
             discovery_wait_ms: 6,
             discovery_stale_served: false,
+            snapshot_revision: 7,
+            render_memo_hit: false,
+            render_memo_hits: 1,
+            render_memo_misses: 2,
+            snapshot_mode: "watching".to_string(),
         });
         obs.record_event(&ObserverEvent::RulesDiscovery {
             floor: "/tmp/ws".into(),
@@ -1815,6 +1834,8 @@ mod tests {
             stale_served: false,
             walk_truncated: false,
             visited_entries: 0,
+            snapshot_revision: 7,
+            snapshot_mode: "watching".to_string(),
         });
         obs.record_event(&ObserverEvent::RulesDiscovery {
             floor: "/tmp/ws".into(),
@@ -1830,6 +1851,8 @@ mod tests {
             stale_served: false,
             walk_truncated: false,
             visited_entries: 0,
+            snapshot_revision: 7,
+            snapshot_mode: "watching".to_string(),
         });
         obs.record_event(&ObserverEvent::LlmRequest {
             parent_agent_alias: None,

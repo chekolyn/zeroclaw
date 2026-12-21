@@ -14360,6 +14360,13 @@ pub struct RulesHookConfig {
     /// hot path (at 300s it was ~40% of a core on a 3.1M-dir workspace).
     #[serde(default = "default_discovery_ttl_secs")]
     pub discovery_ttl_secs: u64,
+    /// Serve every per-turn read from the event-maintained watched snapshot
+    /// (one inotify watcher per process; the V46 hotpath lane) instead of
+    /// the V45 per-turn stat/TTL validation. Default: `true` when the hook
+    /// is enabled. `false` (or `ZEROCLAW_RULES_SNAPSHOT=0`) restores the
+    /// V45 engine byte-for-byte — the documented rollback switch.
+    #[serde(default = "default_snapshot_enabled")]
+    pub snapshot_enabled: bool,
 }
 
 fn default_workspace_dir() -> String {
@@ -14386,6 +14393,10 @@ fn default_discovery_ttl_secs() -> u64 {
     3600
 }
 
+fn default_snapshot_enabled() -> bool {
+    true
+}
+
 impl Default for RulesHookConfig {
     fn default() -> Self {
         Self {
@@ -14398,6 +14409,7 @@ impl Default for RulesHookConfig {
             attach_budget: default_attach_budget(),
             in_play_paths: default_in_play_paths(),
             discovery_ttl_secs: default_discovery_ttl_secs(),
+            snapshot_enabled: default_snapshot_enabled(),
         }
     }
 }
@@ -56807,6 +56819,11 @@ model_provider = \"ollama.default\"
             "the discovery TTL defaults to one hour (the walk is bounded and the \
              TTL is the structural-change backstop only)"
         );
+        assert!(
+            default.snapshot_enabled,
+            "the snapshot engine is the default per-turn path when the hook is \
+             enabled (the V46 watched-snapshot lane); the knob is the rollback switch"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -56821,6 +56838,7 @@ manifest_budget = 7500
 attach_budget = 8000
 in_play_paths = 50
 discovery_ttl_secs = 1800
+snapshot_enabled = false
 "#;
         let parsed: RulesHookConfig = toml::from_str(toml_str).unwrap();
         assert!(parsed.enabled);
@@ -56831,6 +56849,10 @@ discovery_ttl_secs = 1800
         assert_eq!(
             parsed.discovery_ttl_secs, 1800,
             "the discovery TTL knob round-trips from TOML"
+        );
+        assert!(
+            !parsed.snapshot_enabled,
+            "the snapshot knob round-trips from TOML (false restores the V45 engine)"
         );
     }
 

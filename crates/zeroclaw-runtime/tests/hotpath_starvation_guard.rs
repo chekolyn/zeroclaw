@@ -197,3 +197,135 @@ async fn inline_blocking_work_on_workers_starves_the_probe() {
         let _ = tokio::time::timeout(Duration::from_secs(10), turn).await;
     }
 }
+
+// ── The V46 families: the bounded off-worker dispatch covers EVERY family ──
+//
+// The v45 review's A1 residue was that only the prompt-build family ran
+// off-worker; the V46 lane extends the same dispatch to the void and
+// modifying families. These two guards pin the CLASS for those families
+// with the same physics: a handler that blocks inside its async fn must
+// never park a worker, so an independent lightweight probe keeps answering
+// and the turns (or fires) complete.
+
+/// A void-family hook whose `on_heartbeat_tick` blocks the poll that runs
+/// it: the exact pre-fix shape, in a void family.
+struct BlockingVoidHook {
+    gate: Arc<Mutex<()>>,
+}
+
+#[async_trait]
+impl HookHandler for BlockingVoidHook {
+    fn name(&self) -> &str {
+        "blocking-void-test-hook"
+    }
+
+    async fn on_heartbeat_tick(&self) {
+        let _guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        std::thread::sleep(HOLD);
+    }
+}
+
+/// A modifying-family hook whose `before_tool_call` blocks the poll that
+/// runs it: the exact pre-fix shape, in a modifying family.
+struct BlockingModifyingHook {
+    gate: Arc<Mutex<()>>,
+}
+
+#[async_trait]
+impl HookHandler for BlockingModifyingHook {
+    fn name(&self) -> &str {
+        "blocking-modifying-test-hook"
+    }
+
+    async fn before_tool_call(
+        &self,
+        name: String,
+        args: serde_json::Value,
+    ) -> HookResult<(String, serde_json::Value)> {
+        let _guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        std::thread::sleep(HOLD);
+        HookResult::Continue((name, args))
+    }
+}
+
+/// The void-family positive guard: concurrent `fire_heartbeat_tick` dispatches
+/// run the blocking hook through the REAL runner while the probe answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_void_hook_does_not_starve_the_runtime() {
+    let runner = Arc::new({
+        let mut r = HookRunner::new();
+        r.register(Box::new(BlockingVoidHook {
+            gate: Arc::new(Mutex::new(())),
+        }));
+        r
+    });
+
+    let mut fires = Vec::new();
+    for _ in 0..TURNS {
+        let runner = Arc::clone(&runner);
+        fires.push(tokio::spawn(
+            async move { runner.fire_heartbeat_tick().await },
+        ));
+    }
+
+    let probe_elapsed = spawn_health_probe().await;
+    assert!(
+        probe_elapsed <= PROBE_BOUND,
+        "the health-shaped probe answered in {probe_elapsed:?}; the runtime \
+         starved under concurrent blocking VOID-hook fires (bound {PROBE_BOUND:?})"
+    );
+
+    for fire in fires {
+        tokio::time::timeout(Duration::from_secs(10), fire)
+            .await
+            .expect("every void fire completes")
+            .expect("the fire task does not panic");
+    }
+}
+
+/// The modifying-family positive guard: concurrent `before_tool_call`
+/// dispatches run the blocking hook through the REAL runner while the probe
+/// answers, and the calls complete (fail-open past the budget is the
+/// documented posture; the runtime may not starve).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_modifying_hook_does_not_starve_the_runtime() {
+    let runner = Arc::new({
+        let mut r = HookRunner::new();
+        r.register(Box::new(BlockingModifyingHook {
+            gate: Arc::new(Mutex::new(())),
+        }));
+        r
+    });
+
+    let mut calls = Vec::new();
+    for i in 0..TURNS {
+        let runner = Arc::clone(&runner);
+        calls.push(tokio::spawn(async move {
+            runner
+                .run_before_tool_call(format!("tool-{i}"), serde_json::json!({}))
+                .await
+        }));
+    }
+
+    let probe_elapsed = spawn_health_probe().await;
+    assert!(
+        probe_elapsed <= PROBE_BOUND,
+        "the health-shaped probe answered in {probe_elapsed:?}; the runtime \
+         starved under concurrent blocking MODIFYING-hook calls (bound {PROBE_BOUND:?})"
+    );
+
+    for call in calls {
+        let result = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("every modifying call completes")
+            .expect("the call task does not panic");
+        match result {
+            HookResult::Continue((name, _)) => {
+                assert!(name.starts_with("tool-"), "the call passes through: {name}");
+            }
+            HookResult::Cancel(reason) => {
+                panic!("the blocking hook must not cancel calls: {reason}");
+            }
+        }
+    }
+}
