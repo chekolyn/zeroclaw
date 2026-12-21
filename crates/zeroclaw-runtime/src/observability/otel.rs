@@ -742,6 +742,8 @@ impl Observer for OtelObserver {
                 roots,
                 agents_md,
                 stale_served,
+                walk_truncated,
+                visited_entries,
             } => {
                 // One discovery read: on the stat-only hit path AND on a
                 // walk, so the lock-wait time is recorded explicitly on every
@@ -766,6 +768,8 @@ impl Observer for OtelObserver {
                     KeyValue::new("roots", *roots as i64),
                     KeyValue::new("agents_md", *agents_md as i64),
                     KeyValue::new("stale_served", *stale_served),
+                    KeyValue::new("walk_truncated", *walk_truncated),
+                    KeyValue::new("walk_visited_entries", *visited_entries as i64),
                 ];
                 let parent_cx = if *background {
                     // No turn context exists on the walk thread: a root span.
@@ -1809,6 +1813,8 @@ mod tests {
             roots: 2,
             agents_md: 1,
             stale_served: false,
+            walk_truncated: false,
+            visited_entries: 0,
         });
         obs.record_event(&ObserverEvent::RulesDiscovery {
             floor: "/tmp/ws".into(),
@@ -1822,6 +1828,8 @@ mod tests {
             roots: 2,
             agents_md: 1,
             stale_served: false,
+            walk_truncated: false,
+            visited_entries: 0,
         });
         obs.record_event(&ObserverEvent::LlmRequest {
             parent_agent_alias: None,

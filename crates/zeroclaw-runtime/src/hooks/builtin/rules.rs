@@ -519,7 +519,35 @@ fn load_gitignore(root: &Path) -> Option<GitIgnore> {
 /// checkout dirs: `.worktrees/` and `skill-lab.gen/` are legitimately scanned
 /// — a worktree can be the working repo.
 fn is_pruned_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".cargo" | ".cache")
+    // `.git`/`.cargo`/`.cache` are hidden infrastructure. The rest are
+    // generated/dependency trees (package-manager and build outputs) that
+    // never hold a repo root or `.agents/rules`: on the prod floor
+    // (/storage/agents/rocky/workspace, 2026-12-21 measure) these names
+    // covered 67,005 of 3,128,736 dirs, so pruning them removes ~85% of the
+    // walk's directory visits. `build`/`dist` are common PROJECT names, but
+    // the scan never enters a recorded repo root, so these names only matter
+    // OUTSIDE a checkout — where a checkout named `build/` or `dist/` would
+    // now be found via the in-play path resolution instead of the scan.
+    matches!(
+        name,
+        ".git"
+            | ".cargo"
+            | ".cache"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "venv"
+            | "site-packages"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".next"
+            | ".turbo"
+            | ".tox"
+    )
 }
 
 /// A bounded, prune + ignore-aware AGENTS.md walk. Prunes `.git`/`.cargo`/
@@ -612,11 +640,19 @@ fn resolve_repo_root(working_dir: &Path) -> Option<PathBuf> {
 // manifest keyed per floor. A turn that changes nothing does NO traversal —
 // it only stats the small set of marker paths recorded at first discovery.
 
-/// Maximum depth (below the floor) the root finder descends. This bounds the
-/// candidate scan: repos nested deeper than this are not discovered by the
-/// walker, but are still resolved for in-play paths via
-/// [`resolve_repo_root`] (git rev-parse / ancestor `.agents/rules`).
-const MAX_ROOT_SCAN_DEPTH: usize = 16;
+/// Maximum depth (below the floor) the SHALLOW root scan descends (the V45
+/// scan-shaping contract). The prod floor measure (2026-12-21) settled this
+/// shape: 1,129 repo markers exist at depth ≤ 16 but only 447 at depth ≤ 3,
+/// the roots the hook can use are capped at `repo_roots_max` = 4 anyway, and
+/// the roots live at `./<name>`, `./wt/<name>`, `./.worktrees/<name>` — so a
+/// depth-16 descent through every checkout's working tree (>99.9% of the
+/// 3.1M visited dirs) cannot change the result. The scan stops at this depth
+/// and NEVER descends into a recorded repo root; markers below a root come
+/// from the session's in-play paths instead ([`collect_ancestral_markers`]).
+/// Deeper repos are still resolved per in-play path via [`resolve_repo_root`]
+/// (git rev-parse / ancestor `.agents/rules`) — that mechanism predates this
+/// constant.
+const SHALLOW_ROOT_SCAN_DEPTH: usize = 3;
 
 /// The discovery markers a walk records: a `.git` entry (file or dir), a
 /// `.agents/rules` dir, or an `AGENTS.md` file. These are the ONLY paths whose
@@ -644,6 +680,13 @@ pub(crate) struct DiscoveryEntry {
     /// — the backstop for markers that APPEAR without touching a recorded
     /// marker (a new `AGENTS.md`/`.agents/rules`/repo in an existing dir).
     walked_at: Option<std::time::Instant>,
+    /// The walk that produced this entry hit its budget: the manifest is
+    /// PARTIAL (the served roots/AGENTS.md lists are incomplete). Reported
+    /// on every read served from this entry so the degradation is visible.
+    truncated: bool,
+    /// Entries the producing walk read before it stopped (0 when untruncated
+    /// walks are not instrumented — the value is the truncation's evidence).
+    visited_entries: u64,
 }
 
 /// How long a cached floor is trusted for STRUCTURAL changes (a marker that
@@ -661,7 +704,20 @@ pub(crate) struct DiscoveryEntry {
 /// CONTENT edits are still picked up immediately: the served list keeps the
 /// same paths, `scan_rules_dir` re-lists live, and the per-file body cache
 /// re-stats each file at load time.
-const DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+///
+/// V45 raised this from 300s to 3600s: even bounded, a refresh walk costs
+/// seconds of the dedicated walk thread plus real disk I/O — at 300s that
+/// was ~40% of a core on the prod floor (a ~2-min walk every 5 min). The
+/// TTL is the STRUCTURAL-change backstop only; marker mtime changes trigger
+/// earlier refreshes regardless, and `hooks.builtin.rules.discovery_ttl_secs`
+/// overrides the default per deployment.
+const DISCOVERY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The floor the configured TTL is clamped to. `discovery_ttl_secs: 0` would
+/// re-serve stale and kick a walk on EVERY read — the continuous-walk shape
+/// the TTL was raised to 3600s to cure — so an operator setting below a
+/// minute is clamped (the marker-mtime triggers still fire immediately).
+const MIN_DISCOVERY_TTL_SECS: u64 = 60;
 
 /// The process-global discovery state: the per-floor snapshots plus the
 /// single-flight registry, keyed by canonical floor path. Entries are bounded
@@ -899,37 +955,129 @@ fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// The hard backstop on one discovery walk (the V45 hotpath guard): a walk
+/// stops — and its result is marked TRUNCATED — once it has read this many
+/// directory entries or run this long. Normal source trees finish far inside
+/// both; the prod floor (3.1M dirs / 22M entries, 2026-12-21) is the shape
+/// this backstop exists for: its discovery degrades visibly (the WARN row +
+/// the `walk_truncated` span attr) instead of burning a core for ~2 minutes
+/// per walk in the background.
+const WALK_MAX_ENTRIES: usize = 500_000;
+const WALK_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The budget one walk is allowed to consume. `production` is the default;
+/// tests drive a smaller budget through [`walk_budget_test_override_set`].
+#[derive(Debug, Clone, Copy)]
+struct WalkBudget {
+    max_entries: usize,
+    max_duration: std::time::Duration,
+}
+
+impl WalkBudget {
+    const fn production() -> Self {
+        Self {
+            max_entries: WALK_MAX_ENTRIES,
+            max_duration: WALK_MAX_DURATION,
+        }
+    }
+}
+
+#[cfg(test)]
+static WALK_BUDGET_TEST_OVERRIDE: std::sync::Mutex<Option<(PathBuf, WalkBudget)>> =
+    std::sync::Mutex::new(None);
+
+/// Test seam: replace the production walk budget with a smaller one FOR ONE
+/// FLOOR (keyed by path, like the walk slowdown seam, so parallel tests on
+/// other floors never see it) so a test can drive the truncation path
+/// without a 500k-entry tree.
+#[cfg(test)]
+fn walk_budget_test_override_set(floor: &Path, budget: WalkBudget) {
+    *WALK_BUDGET_TEST_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some((floor.to_path_buf(), budget));
+}
+
+#[cfg(test)]
+fn walk_budget_test_override_clear() {
+    *WALK_BUDGET_TEST_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn walk_budget_in_effect(floor: &Path) -> WalkBudget {
+    #[cfg(not(test))]
+    let _ = floor;
+    #[cfg(test)]
+    if let Some((test_floor, budget)) = WALK_BUDGET_TEST_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+    {
+        if test_floor == floor {
+            return *budget;
+        }
+    }
+    WalkBudget::production()
+}
+
+/// One walk's result: the discovery tuples plus whether the walk hit its
+/// budget (TRUNCATED — the served manifest is partial) and how much it
+/// visited before stopping.
+#[derive(Debug, Clone, Default)]
+struct WalkOutcome {
+    roots: Vec<PathBuf>,
+    markers: Vec<(PathBuf, MarkerKind)>,
+    agents_md: Vec<PathBuf>,
+    truncated: bool,
+    visited_entries: u64,
+    visited_dirs: u64,
+}
+
 /// A single (bounded) walk of one floor: find every repo root (dir containing
 /// `.git` or `.agents/rules`) up to `max_depth`, and every marker path
-/// (`AGENTS.md`, `.git`, `.agents/rules`) for the cache. Returns `(roots,
-/// markers, agents_md_paths)`.
+/// (`AGENTS.md`, `.git`, `.agents/rules`) for the cache. Stops at its budget
+/// ([`WalkBudget`]), marking the result truncated; returns `(roots, markers,
+/// agents_md_paths)`.
+///
+/// Test-only today: every production caller takes [`walk_floor_bounded`]
+/// (which reads the truncation this wrapper would discard).
+#[cfg(test)]
 fn walk_floor(
     floor: &Path,
     max_depth: usize,
 ) -> (Vec<PathBuf>, Vec<(PathBuf, MarkerKind)>, Vec<PathBuf>) {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    let mut markers: Vec<(PathBuf, MarkerKind)> = Vec::new();
-    let mut agents_md: Vec<PathBuf> = Vec::new();
+    let outcome = walk_floor_bounded(floor, max_depth, WalkBudget::production());
+    (outcome.roots, outcome.markers, outcome.agents_md)
+}
+
+/// [`walk_floor`] with an explicit budget: the walk counts every directory
+/// entry it reads and stops — truncating the result — once the entry or the
+/// elapsed budget is hit.
+fn walk_floor_bounded(floor: &Path, max_depth: usize, budget: WalkBudget) -> WalkOutcome {
+    let mut outcome = WalkOutcome::default();
     if !floor.is_dir() {
-        return (roots, markers, agents_md);
+        return outcome;
     }
 
     // The floor itself is a candidate root if it holds a marker directly.
-    let floor_is_root = floor.join(".git").exists()
-        || floor.join(".agents").join("rules").is_dir();
+    let floor_is_root = floor.join(".git").exists() || floor.join(".agents").join("rules").is_dir();
     if floor_is_root {
-        roots.push(canon(floor));
+        outcome.roots.push(canon(floor));
     }
     if floor.join(".git").exists() {
-        markers.push((floor.join(".git"), MarkerKind::Git));
+        outcome.markers.push((floor.join(".git"), MarkerKind::Git));
     }
     let agents_rules = floor.join(".agents").join("rules");
     if agents_rules.is_dir() {
-        markers.push((agents_rules, MarkerKind::AgentsRulesDir));
+        outcome
+            .markers
+            .push((agents_rules, MarkerKind::AgentsRulesDir));
     }
     if floor.join("AGENTS.md").is_file() {
-        markers.push((floor.join("AGENTS.md"), MarkerKind::AgentsMd));
-        agents_md.push(floor.join("AGENTS.md"));
+        outcome
+            .markers
+            .push((floor.join("AGENTS.md"), MarkerKind::AgentsMd));
+        outcome.agents_md.push(floor.join("AGENTS.md"));
     }
 
     // The floor's ignore spec (.gitignore + .git/info/exclude).
@@ -937,21 +1085,40 @@ fn walk_floor(
         ignores: load_gitignore(floor),
     };
 
+    // The seen-set keys on the pushed (lexical) path: symlinked dirs are
+    // never pushed (the N6 check below), so two lexical paths can only alias
+    // through a symlink that is never followed. That is why the per-directory
+    // `canonicalize()` is gone — it cost a syscall round-trip on EVERY
+    // visited directory (a third of the prod floor's walk cost) to dedupe
+    // aliases that cannot occur.
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(floor.to_path_buf(), 0)];
+    let started = std::time::Instant::now();
     while let Some((current, depth)) = stack.pop() {
         if depth >= max_depth {
             continue;
         }
-        if let Ok(c) = std::fs::canonicalize(&current)
-            && !seen.insert(c)
-        {
+        outcome.visited_dirs += 1;
+        if !seen.insert(current.clone()) {
             continue;
+        }
+        if started.elapsed() >= budget.max_duration {
+            outcome.truncated = true;
+            break;
         }
         let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
+        let mut over_budget = false;
         for entry in entries.flatten() {
+            outcome.visited_entries += 1;
+            if outcome.visited_entries >= budget.max_entries as u64
+                || started.elapsed() >= budget.max_duration
+            {
+                outcome.truncated = true;
+                over_budget = true;
+                break;
+            }
             let path = entry.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let ft = match entry.file_type() {
@@ -960,13 +1127,13 @@ fn walk_floor(
             };
 
             if name == "AGENTS.md" && ft.is_file() {
-                markers.push((path.clone(), MarkerKind::AgentsMd));
-                agents_md.push(path.clone());
+                outcome.markers.push((path.clone(), MarkerKind::AgentsMd));
+                outcome.agents_md.push(path.clone());
                 continue;
             }
             if !ft.is_dir() {
                 if name == ".git" {
-                    markers.push((path.clone(), MarkerKind::Git));
+                    outcome.markers.push((path.clone(), MarkerKind::Git));
                 }
                 continue;
             }
@@ -974,7 +1141,7 @@ fn walk_floor(
             // Prune always-pruned dirs, but record `.git` as a marker first.
             if is_pruned_dir(name) {
                 if name == ".git" {
-                    markers.push((path.clone(), MarkerKind::Git));
+                    outcome.markers.push((path.clone(), MarkerKind::Git));
                 }
                 continue;
             }
@@ -990,23 +1157,123 @@ fn walk_floor(
                 continue;
             }
             let child_agents_rules = path.join(".agents").join("rules");
-            if path.join(".git").exists() || child_agents_rules.is_dir() {
-                roots.push(canon(&path));
+            let is_root = path.join(".git").exists() || child_agents_rules.is_dir();
+            if is_root {
+                outcome.roots.push(canon(&path));
+                // The root's own marker paths live INSIDE the root and the
+                // scan does not descend: record them here so the stat-only
+                // freshness validation still watches them.
+                let root_git = path.join(".git");
+                if root_git.exists() {
+                    outcome.markers.push((root_git, MarkerKind::Git));
+                }
+                let root_agents_md = path.join("AGENTS.md");
+                if root_agents_md.is_file() {
+                    outcome
+                        .markers
+                        .push((root_agents_md.clone(), MarkerKind::AgentsMd));
+                    outcome.agents_md.push(root_agents_md);
+                }
             }
             if child_agents_rules.is_dir() {
-                markers.push((child_agents_rules, MarkerKind::AgentsRulesDir));
+                outcome
+                    .markers
+                    .push((child_agents_rules, MarkerKind::AgentsRulesDir));
+            }
+            if is_root {
+                // The scan-shaping contract: a recorded repo root is NOT
+                // descended into — the root's working tree (its `.git`
+                // internals, dependency and build trees) cannot hold a repo
+                // root the hook would use, and descending there is what made
+                // the walk visit 3.1M dirs to find 1,129 markers. Markers
+                // BELOW a root are discovered on demand from the session's
+                // in-play paths ([`collect_ancestral_markers`]); the root's
+                // OWN AGENTS.md and `.agents/rules` were recorded just above.
+                continue;
             }
             stack.push((path, depth + 1));
+        }
+        if over_budget {
+            break;
+        }
+    }
+    outcome.roots.sort();
+    outcome.roots.dedup();
+    outcome.markers.sort();
+    outcome.markers.dedup();
+    outcome.agents_md.sort();
+    outcome.agents_md.dedup();
+    outcome
+}
+
+/// The on-demand nested-marker discovery (the scan-shaping contract's other
+/// half): the floor walk records a repo root and STOPS there — it never
+/// descends into a checkout's working tree — so markers BELOW a root (a
+/// subproject's `AGENTS.md`, a nested repo) are discovered from the
+/// session's in-play paths instead. For every seed path, walk UP from the
+/// path's directory to the floor (inclusive), collecting each ancestor's
+/// `AGENTS.md` and each ancestor that is itself a repo root (`.git` or
+/// `.agents/rules`).
+///
+/// Accepted difference, documented in the lineage row: a nested `AGENTS.md`
+/// far from any in-play path is not listed until the session touches
+/// something under it. The upward walk costs a handful of stats per in-play
+/// path — never a floor scan.
+fn collect_ancestral_markers(floor: &Path, seeds: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut agents_md: Vec<PathBuf> = Vec::new();
+    let floor_canon = canon(floor);
+    for seed in seeds {
+        // Canonicalise the seed once: on macOS the temp dir's raw path
+        // (`/var/...`) aliases its canonical form (`/private/var/...`), and
+        // the ancestor chain must prefix-match the canonical floor. The
+        // chain below then stays canonical without a stat per level.
+        let mut owned_dir = if seed.is_dir() {
+            seed.clone()
+        } else {
+            match seed.parent() {
+                Some(parent) => parent.to_path_buf(),
+                None => continue,
+            }
+        };
+        // The seed's directory may not exist yet (a path the agent is about
+        // to create): `canon` then falls back to the raw path, which never
+        // prefix-matches the canonical floor and breaks the chain after one
+        // level. Ascend to the deepest EXISTING ancestor first.
+        while !owned_dir.exists() {
+            match owned_dir.parent() {
+                Some(parent) => owned_dir = parent.to_path_buf(),
+                None => break,
+            }
+        }
+        let mut dir = canon(&owned_dir);
+        loop {
+            if dir.join("AGENTS.md").is_file() {
+                agents_md.push(dir.join("AGENTS.md"));
+            }
+            if dir.join(".git").exists() || dir.join(".agents").join("rules").is_dir() {
+                roots.push(canon(&dir));
+            }
+            if dir == floor_canon {
+                break;
+            }
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            let parent = parent.to_path_buf();
+            if !parent.starts_with(&floor_canon) {
+                // The chain left the workspace floor (or the seed itself sat
+                // outside it): the floor bounds the walk.
+                break;
+            }
+            dir = parent;
         }
     }
     roots.sort();
     roots.dedup();
-    markers.sort();
-    markers.dedup();
     agents_md.sort();
     agents_md.dedup();
-
-    (roots, markers, agents_md)
+    (roots, agents_md)
 }
 
 /// What one discovery read did, with the timings the rules telemetry reports.
@@ -1022,6 +1289,12 @@ pub(crate) struct DiscoveryRead {
     pub cache_hit: bool,
     /// The read served the stale-while-revalidate snapshot.
     pub stale_served: bool,
+    /// The walk behind this read hit its entry/time budget: the manifest is
+    /// PARTIAL. False for every read whose producing walk finished whole.
+    pub truncated: bool,
+    /// Entries the producing walk read before it stopped (0 when the read
+    /// was a cache hit or served a whole snapshot).
+    pub visited_entries: u64,
     /// The read waited on a walk it did not run (a cold-start join).
     pub joined: bool,
     /// The walk's duration when this read ran or joined one (ms).
@@ -1100,12 +1373,22 @@ impl DiscoveryEmit {
             roots: read.roots.len(),
             agents_md: read.agents_md.len(),
             stale_served: read.stale_served,
+            walk_truncated: read.truncated,
+            visited_entries: read.visited_entries,
         });
     }
 
     /// The walk thread's own event for a spawned walk: the walk's real
     /// duration and result, with no turn id (a root span).
-    fn emit_background_walk(&self, floor: &Path, walk_ms: u128, roots: usize, agents_md: usize) {
+    fn emit_background_walk(
+        &self,
+        floor: &Path,
+        walk_ms: u128,
+        roots: usize,
+        agents_md: usize,
+        truncated: bool,
+        visited_entries: u64,
+    ) {
         self.observer.record_event(&ObserverEvent::RulesDiscovery {
             floor: floor.display().to_string(),
             turn_id: None,
@@ -1118,6 +1401,8 @@ impl DiscoveryEmit {
             roots,
             agents_md,
             stale_served: false,
+            walk_truncated: truncated,
+            visited_entries,
         });
     }
 }
@@ -1138,7 +1423,7 @@ fn discover_floor_core(
     // the discovery state lock plus the stat-only validation.
     let decide_ms = t0.elapsed().as_millis();
     let read = match plan {
-        DiscoveryPlan::Hit(roots, agents_md) => DiscoveryRead {
+        DiscoveryPlan::Hit(roots, agents_md, truncated, visited_entries) => DiscoveryRead {
             roots,
             agents_md,
             walked: false,
@@ -1147,10 +1432,12 @@ fn discover_floor_core(
             joined: false,
             walk_ms: 0,
             wait_ms: decide_ms,
+            truncated,
+            visited_entries,
         },
         // Stale-while-revalidate: the previous snapshot is served now; the
         // refresh (kicked here or already in flight) lands for a later call.
-        DiscoveryPlan::ServeStale(roots, agents_md) => DiscoveryRead {
+        DiscoveryPlan::ServeStale(roots, agents_md, truncated, visited_entries) => DiscoveryRead {
             roots,
             agents_md,
             walked: false,
@@ -1159,12 +1446,15 @@ fn discover_floor_core(
             joined: false,
             walk_ms: 0,
             wait_ms: decide_ms,
+            truncated,
+            visited_entries,
         },
         DiscoveryPlan::WalkCold { floor, key, slot } => {
             if walk_inline {
                 // The caller already runs on a dedicated thread (the startup
                 // warm): walk HERE, off every async worker.
-                let (walk_ms, _roots, _agents) = walk_and_publish(&floor, &key, &slot);
+                let (walk_ms, _roots, _agents, _truncated, _visited) =
+                    walk_and_publish(&floor, &key, &slot);
                 let mut read = read_published(&key);
                 read.walked = true;
                 read.joined = false;
@@ -1221,11 +1511,12 @@ fn discover_floor_core(
 /// What a discover call decided to do, decided under the state lock and
 /// executed WITHOUT it (no lock is ever held across a walk).
 enum DiscoveryPlan {
-    /// Stat-valid hit: serve the cached snapshot.
-    Hit(Vec<PathBuf>, Vec<PathBuf>),
+    /// Stat-valid hit: serve the cached snapshot (with the producing walk's
+    /// truncation state — a partial manifest stays visible on every read).
+    Hit(Vec<PathBuf>, Vec<PathBuf>, bool, u64),
     /// An entry exists but is invalid, and a refresh is already in flight:
     /// serve the stale snapshot; the refresh lands for a later call.
-    ServeStale(Vec<PathBuf>, Vec<PathBuf>),
+    ServeStale(Vec<PathBuf>, Vec<PathBuf>, bool, u64),
     /// The caller must walk (no entry, or the caller asked to walk inline):
     /// `floor`/`key` identify the floor, `slot` the single-flight registration.
     WalkCold {
@@ -1249,80 +1540,137 @@ fn decide_discovery_plan(
     walk_inline: bool,
     emit: Option<&DiscoveryEmit>,
 ) -> DiscoveryPlan {
-    let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
-    let st = guard.get_or_insert_with(DiscoveryState::default);
+    // Phase 1 — under the state lock, MAP OPERATIONS ONLY: read the entry,
+    // collect the marker paths with their recorded mtimes, and drop the
+    // lock. The stat-only validation itself runs in phase 2 WITHOUT the
+    // lock — a process-global lock must never span I/O (the hotpath rule;
+    // the stats are bounded — one per recorded marker — but the rule's
+    // letter is the letter that keeps the gate honest).
+    let snapshot = {
+        let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard.get_or_insert_with(DiscoveryState::default);
+        st.entries.get(key).map(|e| {
+            (
+                e.roots.clone(),
+                e.agents_md.clone(),
+                e.markers
+                    .iter()
+                    .map(|(p, _, m)| (p.clone(), *m))
+                    .collect::<Vec<_>>(),
+                e.walked_at,
+                e.truncated,
+                e.visited_entries,
+            )
+        })
+    };
 
-    if let Some(e) = st.entries.get(key) {
-        let stat_start = std::time::Instant::now();
-        // Structural freshness: the TTL backstop for markers that APPEARED
-        // (mtimes of recorded markers cannot see a new sibling/deep marker).
-        // The floor's own mtime is deliberately NOT checked — on a busy
-        // workspace it moves whenever a top-level entry appears, which
-        // re-entered the walk far more often than every TTL (the pre-recall
-        // gateway hang). Cost, stated: a newly created root/AGENTS.md waits
-        // for the next refresh; content edits are immediate (body cache).
-        let structure_ok = e
-            .walked_at
-            .map(|t| stat_start.duration_since(t) < ttl)
-            .unwrap_or(false);
-        let all_ok = structure_ok
-            && e.markers
-                .iter()
-                .all(|(p, _, m)| mtime_secs(p).map(|cur| cur == *m).unwrap_or(false));
-        if all_ok {
-            // Stat-only cache hit: NO traversal.
-            let stat_millis = stat_start.elapsed().as_millis();
-            {
-                let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
-                s.stat_hits += 1;
-                s.last_stat_millis = stat_millis;
-            }
-            return DiscoveryPlan::Hit(e.roots.clone(), e.agents_md.clone());
-        }
-
-        // Invalid (expired TTL or a changed marker): serve the stale snapshot
-        // NOW. If no walk is in flight for this floor, kick one — single-
-        // flight means at most one walk per floor at any moment.
-        let stale_roots = e.roots.clone();
-        let stale_agents = e.agents_md.clone();
-        {
-            let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
-            s.stale_serves += 1;
-        }
-        if st.inflight.contains_key(key) {
-            return DiscoveryPlan::ServeStale(stale_roots, stale_agents);
+    let Some((roots, agents_md, markers, walked_at, truncated, visited_entries)) = snapshot
+    else {
+        // Cold: no entry.
+        let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard.get_or_insert_with(DiscoveryState::default);
+        if let Some(slot) = st.inflight.get(key).cloned() {
+            return DiscoveryPlan::JoinWalk(slot);
         }
         let slot = std::sync::Arc::new(WalkSlot::new());
         st.inflight
             .insert(key.to_path_buf(), std::sync::Arc::clone(&slot));
-        if walk_inline {
+        return DiscoveryPlan::WalkCold {
+            floor: floor.to_path_buf(),
+            key: key.to_path_buf(),
+            slot,
+        };
+    };
+
+    // Phase 2 — the stat-only validation, NO lock held. Structural
+    // freshness is the TTL backstop for markers that APPEARED (mtimes of
+    // recorded markers cannot see a new sibling/deep marker). The floor's
+    // own mtime is deliberately NOT checked — on a busy workspace it moves
+    // whenever a top-level entry appears, which re-entered the walk far
+    // more often than every TTL (the pre-recall gateway hang). Cost,
+    // stated: a newly created root/AGENTS.md waits for the next refresh;
+    // content edits are immediate (body cache).
+    let stat_start = std::time::Instant::now();
+    let structure_ok = walked_at
+        .map(|t| stat_start.duration_since(t) < ttl)
+        .unwrap_or(false);
+    let markers_ok = markers
+        .iter()
+        .all(|(p, m)| mtime_secs(p).map(|cur| cur == *m).unwrap_or(false));
+    let all_ok = structure_ok && markers_ok;
+
+    // Phase 3 — re-acquire the lock and act on the verdict. The entry may
+    // have been replaced (a newer walk published) or flushed while the
+    // lock was down: a NEWER walked_at wins — serve the newer snapshot —
+    // and a vanished entry falls back to the cold path.
+    let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
+    let st = guard.get_or_insert_with(DiscoveryState::default);
+    match st.entries.get(key) {
+        Some(e) if e.walked_at != walked_at => {
+            // A newer walk published while the stats ran: serve IT.
+            return DiscoveryPlan::Hit(
+                e.roots.clone(),
+                e.agents_md.clone(),
+                e.truncated,
+                e.visited_entries,
+            );
+        }
+        None => {
+            // The entry was flushed while the stats ran: cold path.
+            if let Some(slot) = st.inflight.get(key).cloned() {
+                return DiscoveryPlan::JoinWalk(slot);
+            }
+            let slot = std::sync::Arc::new(WalkSlot::new());
+            st.inflight
+                .insert(key.to_path_buf(), std::sync::Arc::clone(&slot));
             return DiscoveryPlan::WalkCold {
                 floor: floor.to_path_buf(),
                 key: key.to_path_buf(),
                 slot,
             };
         }
-        if !spawn_walk_thread(key.to_path_buf(), floor.to_path_buf(), slot, emit.cloned()) {
-            // No walker could be started: drop the registration so later
-            // callers kick their own refresh instead of joining a walk that
-            // never runs. The served-stale snapshot stands until then.
-            slot_complete_and_unregister(key);
+        _ => {}
+    }
+    if all_ok {
+        // Stat-only cache hit: NO traversal.
+        let stat_millis = stat_start.elapsed().as_millis();
+        {
+            let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
+            s.stat_hits += 1;
+            s.last_stat_millis = stat_millis;
         }
-        return DiscoveryPlan::ServeStale(stale_roots, stale_agents);
+        return DiscoveryPlan::Hit(roots, agents_md, truncated, visited_entries);
     }
 
-    // Cold: no entry.
-    if let Some(slot) = st.inflight.get(key).cloned() {
-        return DiscoveryPlan::JoinWalk(slot);
+    // Invalid (expired TTL or a changed marker): serve the stale snapshot
+    // NOW. If no walk is in flight for this floor, kick one — single-
+    // flight means at most one walk per floor at any moment.
+    let stale_roots = roots.clone();
+    let stale_agents = agents_md.clone();
+    {
+        let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
+        s.stale_serves += 1;
+    }
+    if st.inflight.contains_key(key) {
+        return DiscoveryPlan::ServeStale(stale_roots, stale_agents, truncated, visited_entries);
     }
     let slot = std::sync::Arc::new(WalkSlot::new());
     st.inflight
         .insert(key.to_path_buf(), std::sync::Arc::clone(&slot));
-    DiscoveryPlan::WalkCold {
-        floor: floor.to_path_buf(),
-        key: key.to_path_buf(),
-        slot,
+    if walk_inline {
+        return DiscoveryPlan::WalkCold {
+            floor: floor.to_path_buf(),
+            key: key.to_path_buf(),
+            slot,
+        };
     }
+    if !spawn_walk_thread(key.to_path_buf(), floor.to_path_buf(), slot, emit.cloned()) {
+        // No walker could be started: drop the registration so later
+        // callers kick their own refresh instead of joining a walk that
+        // never runs. The served-stale snapshot stands until then.
+        slot_complete_and_unregister(key);
+    }
+    DiscoveryPlan::ServeStale(stale_roots, stale_agents, truncated, visited_entries)
 }
 
 /// Spawn the walk on a dedicated thread named for the discovery walks. The
@@ -1339,9 +1687,17 @@ fn spawn_walk_thread(
     std::thread::Builder::new()
         .name("rules-discovery-walk".to_string())
         .spawn(move || {
-            let (walk_ms, roots, agents_md) = walk_and_publish(&floor, &key, &slot);
+            let (walk_ms, roots, agents_md, truncated, visited_entries) =
+                walk_and_publish(&floor, &key, &slot);
             if let Some(emit) = background_emit.as_ref() {
-                emit.emit_background_walk(&floor, walk_ms, roots, agents_md);
+                emit.emit_background_walk(
+                    &floor,
+                    walk_ms,
+                    roots,
+                    agents_md,
+                    truncated,
+                    visited_entries,
+                );
             }
         })
         .is_ok()
@@ -1364,24 +1720,42 @@ fn slot_complete_and_unregister(key: &Path) {
 /// The walk itself: NO discovery lock is held while it runs. Publishes the
 /// fresh entry under a short lock, completes the slot (waiters wake and read
 /// the entry), then drops the single-flight registration. Returns the walk's
-/// duration and the discovered cardinalities for the walk's own telemetry.
+/// duration, the discovered cardinalities, and the walk's truncation (the
+/// hard budget backstop) for the walk's own telemetry.
 fn walk_and_publish(
     floor: &Path,
     key: &Path,
     slot: &std::sync::Arc<WalkSlot>,
-) -> (u128, usize, usize) {
+) -> (u128, usize, usize, bool, u64) {
     #[cfg(test)]
     apply_walk_test_slowdown(floor);
 
+    let budget = walk_budget_in_effect(floor);
     let start = std::time::Instant::now();
-    let (roots, markers, agents_md) = walk_floor(floor, MAX_ROOT_SCAN_DEPTH);
+    let outcome = walk_floor_bounded(floor, SHALLOW_ROOT_SCAN_DEPTH, budget);
     let walk_millis = start.elapsed().as_millis();
+    if outcome.truncated {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "floor": floor.display().to_string(),
+                    "visited_entries": outcome.visited_entries,
+                    "visited_dirs": outcome.visited_dirs,
+                    "budget_entries": budget.max_entries,
+                    "budget_secs": budget.max_duration.as_secs(),
+                })),
+            "rules discovery walk truncated at its budget; the served manifest is partial"
+        );
+    }
     {
         let mut s = DISCOVERY_STATS.lock().unwrap_or_else(|p| p.into_inner());
         s.walks += 1;
         s.walk_millis += walk_millis;
     }
-    let marker_entries: Vec<(PathBuf, MarkerKind, u64)> = markers
+    let marker_entries: Vec<(PathBuf, MarkerKind, u64)> = outcome
+        .markers
         .into_iter()
         .map(|(p, k)| {
             let m = mtime_secs(&p).unwrap_or(0);
@@ -1395,9 +1769,11 @@ fn walk_and_publish(
             key.to_path_buf(),
             DiscoveryEntry {
                 markers: marker_entries,
-                roots: roots.clone(),
-                agents_md: agents_md.clone(),
+                roots: outcome.roots.clone(),
+                agents_md: outcome.agents_md.clone(),
                 walked_at: Some(start),
+                truncated: outcome.truncated,
+                visited_entries: outcome.visited_entries,
             },
         );
         if st.entries.len() > DISCOVERY_CACHE_CAPACITY {
@@ -1411,7 +1787,13 @@ fn walk_and_publish(
     if let Some(st) = guard.as_mut() {
         st.inflight.remove(key);
     }
-    (walk_millis, roots.len(), agents_md.len())
+    (
+        walk_millis,
+        outcome.roots.len(),
+        outcome.agents_md.len(),
+        outcome.truncated,
+        outcome.visited_entries,
+    )
 }
 
 /// Read the entry a completed walk published. Unreachable-empty in practice
@@ -1425,6 +1807,8 @@ fn read_published(key: &Path) -> DiscoveryRead {
         return DiscoveryRead {
             roots: e.roots.clone(),
             agents_md: e.agents_md.clone(),
+            truncated: e.truncated,
+            visited_entries: e.visited_entries,
             ..DiscoveryRead::default()
         };
     }
@@ -1851,7 +2235,9 @@ impl RulesHook {
         // outcome, blocked time) rides the turn's observer when one is
         // attached, and aggregates into the build's DiscoveryAgg.
         let emit = DiscoveryEmit::from_ctx(ctx);
-        let read = discover_floor_core(ws, DISCOVERY_CACHE_TTL, false, emit.as_ref());
+        let ttl =
+            std::time::Duration::from_secs(self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS));
+        let read = discover_floor_core(ws, ttl, false, emit.as_ref());
         agg.absorb(&read);
         for root in &read.roots {
             if seen.insert(root.clone()) {
@@ -1927,12 +2313,18 @@ impl RulesHook {
         // practice.
         let stamp = body_cache_stamp(path);
         if let Some((nanos, size)) = stamp {
-            let cache = RULE_BODY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(map) = cache.as_ref()
-                && let Some(cached) = map.get(path)
-                && cached.mtime_nanos == nanos
-                && cached.size == size
-            {
+            // The cache lock guards map operations ONLY: clone the hit and
+            // drop the guard BEFORE any file read — a lock guard alive across
+            // blocking I/O is the hotpath stall class the
+            // hotpath_blocking_lock_gate.py freezes.
+            let cached_hit = RULE_BODY_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|map| map.get(path))
+                .filter(|cached| cached.mtime_nanos == nanos && cached.size == size)
+                .map(|cached| (cached.frontmatter.clone(), cached.body.clone()));
+            if let Some((frontmatter, body)) = cached_hit {
                 // Cache hit: serve the parsed pieces WITHOUT reading the file.
                 record_body_hit();
                 // Scope-relative depth (path components) drives deepest-wins
@@ -1943,10 +2335,10 @@ impl RulesHook {
                     .unwrap_or(0);
                 return Some(Rule {
                     path: path.to_path_buf(),
-                    frontmatter: cached.frontmatter.clone(),
+                    frontmatter,
                     scope,
                     mtime_secs: (nanos / 1_000_000_000) as u64,
-                    body: cached.body.clone(),
+                    body,
                     depth,
                 });
             }
@@ -2214,7 +2606,20 @@ impl RulesHook {
             Vec::new()
         };
         let emit = DiscoveryEmit::from_ctx(ctx);
-        self.discover_agents_md_from_roots(roots, ctx.workspace(), agg, emit.as_ref())
+        // The seeds for the on-demand nested markers: the session's in-play
+        // paths, anchored to the workspace exactly as the root refiner does.
+        let seeds: Vec<PathBuf> = read_in_play_paths(ctx.alias(), ctx.session_id())
+            .into_iter()
+            .map(|p| {
+                let path = Path::new(&p);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    ctx.workspace().join(path)
+                }
+            })
+            .collect();
+        self.discover_agents_md_from_roots(roots, ctx.workspace(), &seeds, agg, emit.as_ref())
     }
 
     /// The deterministic part of AGENTS.md discovery: given the resolved repo
@@ -2226,6 +2631,7 @@ impl RulesHook {
         &self,
         roots: Vec<PathBuf>,
         ws: &Path,
+        seeds: &[PathBuf],
         agg: &mut DiscoveryAgg,
         emit: Option<&DiscoveryEmit>,
     ) -> Vec<AgentsMd> {
@@ -2240,18 +2646,28 @@ impl RulesHook {
         // mtime-cached walk the root finder uses — no second full scan here.
         // `is_root` is recomputed per path relative to a resolved repo root or
         // the workspace floor below.
-        let floor_agents = discover_floor_core(ws, DISCOVERY_CACHE_TTL, false, emit);
+        let floor_agents = discover_floor_core(
+            ws,
+            std::time::Duration::from_secs(
+                self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS),
+            ),
+            false,
+            emit,
+        );
         agg.absorb(&floor_agents);
-        let floor_agents = floor_agents.agents_md;
+        let mut floor_agents = floor_agents.agents_md;
+        // The scan-shaping contract: the shallow walk stopped at repo roots,
+        // so markers BELOW a root (a subproject's AGENTS.md) come from the
+        // session's in-play paths — walk up each anchored seed to the floor.
+        let (_, ancestral_agents) = collect_ancestral_markers(ws, seeds);
+        floor_agents.extend(ancestral_agents);
         let ws_canon = canon(ws);
         // Canonicalise each discovered AGENTS.md ONCE (not per repo root): the
         // filter below then does pure path-prefix comparisons, so a workspace
         // with many nested `AGENTS.md` files × several repo roots costs a few
         // hundred `canonicalize` calls instead of `agents × roots`.
-        let floor_agents_canon: Vec<(PathBuf, PathBuf)> = floor_agents
-            .iter()
-            .map(|p| (canon(p), p.clone()))
-            .collect();
+        let floor_agents_canon: Vec<(PathBuf, PathBuf)> =
+            floor_agents.iter().map(|p| (canon(p), p.clone())).collect();
 
         // Repo scopes FIRST — root + nested AGENTS.md. A repo root that is also
         // a workspace subdirectory must keep its repo-root classification
@@ -2323,14 +2739,16 @@ impl RulesHook {
         // Per-file body cache (see `load_rule` for the contract).
         let stamp = body_cache_stamp(path);
         if let Some((nanos, size)) = stamp {
-            let cache = AGENTS_MD_BODY_CACHE
+            // The cache lock guards map operations ONLY: clone the hit and
+            // drop the guard BEFORE any file read (see `load_rule`).
+            let cached_hit = AGENTS_MD_BODY_CACHE
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(map) = cache.as_ref()
-                && let Some(cached) = map.get(path)
-                && cached.mtime_nanos == nanos
-                && cached.size == size
-            {
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|map| map.get(path))
+                .filter(|cached| cached.mtime_nanos == nanos && cached.size == size)
+                .map(|cached| cached.body.clone());
+            if let Some(body) = cached_hit {
                 // Cache hit: serve the body WITHOUT reading the file.
                 record_body_hit();
                 let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -2339,7 +2757,7 @@ impl RulesHook {
                     dir,
                     scope,
                     is_root,
-                    body: cached.body.clone(),
+                    body,
                 });
             }
         }
@@ -4218,6 +4636,345 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn walk_prunes_generated_dependency_dirs() {
+        // The generated/dependency dir names (node_modules, target, …) can
+        // never hold a repo root or `.agents/rules`; on the prod floor they
+        // covered 67,005 of 3,128,736 dirs (2026-12-21 measure). The walk
+        // must skip their whole subtrees — including any `.git` or
+        // `AGENTS.md` planted inside them — so the visited count stays at
+        // the real tree's size.
+        let dir = std::env::temp_dir().join(format!("zc-rules-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The real tree: one repo root with a rules dir + AGENTS.md, plus a
+        // plain nested directory that is walked normally.
+        std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
+        std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
+        std::fs::write(
+            dir.join("repo").join(".agents").join("rules").join("r.md"),
+            "---\nname: r\ndescription: probe\n---\nBody.\n",
+        )
+        .unwrap();
+        for i in 0..200 {
+            std::fs::create_dir_all(dir.join("src").join(format!("mod-{i}"))).unwrap();
+        }
+        // The dependency trees: 500 dirs under node_modules and 300 under
+        // target, each carrying markers that must NEVER be discovered.
+        for i in 0..500 {
+            std::fs::create_dir_all(dir.join("node_modules").join(format!("pkg-{i}"))).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("node_modules").join("vendored").join(".git")).unwrap();
+        std::fs::write(
+            dir.join("node_modules").join("vendored").join("AGENTS.md"),
+            "must never be discovered\n",
+        )
+        .unwrap();
+        for i in 0..300 {
+            std::fs::create_dir_all(dir.join("target").join(format!("build-{i}"))).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("target").join("fake-repo").join(".git")).unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = walk_floor_bounded(&dir, SHALLOW_ROOT_SCAN_DEPTH, WalkBudget::production());
+        let walk_ms = started.elapsed().as_millis();
+
+        assert_eq!(
+            outcome.roots.len(),
+            1,
+            "exactly one root — the real repo, nothing under the pruned trees: {:?}",
+            outcome.roots
+        );
+        assert_eq!(
+            outcome.agents_md,
+            vec![dir.join("repo").join("AGENTS.md")],
+            "no AGENTS.md under the pruned trees: {:?}",
+            outcome.agents_md
+        );
+        assert!(
+            outcome.visited_dirs < 300,
+            "the dependency subtrees (800 dirs) were not visited: visited_dirs={}",
+            outcome.visited_dirs
+        );
+        println!(
+            "walk-prune fixture: dirs_present=1000+ visited_dirs={} visited_entries={} walk_ms={walk_ms} truncated={}",
+            outcome.visited_dirs, outcome.visited_entries, outcome.truncated
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn walk_budget_truncates_marks_the_result_and_reports_the_attr() {
+        // The hard backstop: a walk past its entry budget stops, marks its
+        // result TRUNCATED, emits the budget WARN row, and every read served
+        // from it — turn-path read and background walk event alike — carries
+        // walk_truncated=true with the visited count.
+        let dir = instr_workspace("zc-rules-walk-budget");
+        for i in 0..40 {
+            let d = dir.join(format!("deep-{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("filler.txt"), "x\n").unwrap();
+        }
+        walk_budget_test_override_set(
+            &dir,
+            WalkBudget {
+                max_entries: 10,
+                max_duration: std::time::Duration::from_secs(30),
+            },
+        );
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let obs = std::sync::Arc::new(RecordingObserver::default());
+        let hook = RulesHook::new(RulesHookConfig {
+            enabled: true,
+            global_dir: String::new(),
+            workspace_dir: ".agents/rules".to_string(),
+            repo_discovery: true,
+            ..RulesHookConfig::default()
+        });
+        let ctx = PromptBuildHookContext::new("budget-agent", dir.clone(), "sess-1", "turn-1")
+            .with_observer(obs.clone());
+        let _ = hook
+            .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+            .await;
+
+        // Both the turn-path read and the background walk event report the
+        // truncation with the visited count.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut truncated_turn_event = false;
+        let mut truncated_background_event = false;
+        while std::time::Instant::now() < deadline
+            && (!truncated_turn_event || !truncated_background_event)
+        {
+            for e in obs.events() {
+                if let ObserverEvent::RulesDiscovery {
+                    background,
+                    walk_truncated,
+                    visited_entries,
+                    ..
+                } = e
+                {
+                    if walk_truncated && visited_entries == 10 {
+                        if background {
+                            truncated_background_event = true;
+                        } else {
+                            truncated_turn_event = true;
+                        }
+                    }
+                }
+            }
+            if !(truncated_turn_event && truncated_background_event) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(
+            truncated_turn_event,
+            "the turn-path read reports walk_truncated=true with the visited count"
+        );
+        assert!(
+            truncated_background_event,
+            "the background walk event reports walk_truncated=true with the visited count"
+        );
+
+        // The budget WARN row fired on the walk thread.
+        let mut warn_row = None;
+        let warn_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < warn_deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| {
+                            m == "rules discovery walk truncated at its budget; the served manifest is partial"
+                        })
+                    {
+                        warn_row = Some(value);
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+        zeroclaw_log::clear_broadcast_hook();
+        walk_budget_test_override_clear();
+        let row = warn_row.expect("the truncated walk emits its budget WARN row");
+        assert_eq!(
+            row["attributes"]["visited_entries"].as_u64(),
+            Some(10),
+            "{row}"
+        );
+        assert_eq!(
+            row["attributes"]["budget_entries"].as_u64(),
+            Some(10),
+            "{row}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build the prod-shaped floor: top-level repos, `wt/<name>` checkouts,
+    /// `.worktrees/<name>`, a nested subproject INSIDE a checkout, and heavy
+    /// dependency/scratch trees.
+    fn prod_shaped_floor(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Top-level repos (depth 1).
+        for name in ["alpha", "beta", "gamma"] {
+            std::fs::create_dir_all(dir.join(name).join(".git")).unwrap();
+            std::fs::write(dir.join(name).join("AGENTS.md"), "law\n").unwrap();
+            // Heavy dependency tree INSIDE each checkout — never visited.
+            for i in 0..40 {
+                std::fs::create_dir_all(dir.join(name).join("node_modules").join(format!("p{i}")))
+                    .unwrap();
+            }
+        }
+        // wt/<name> checkouts (depth 2), one with a nested subproject whose
+        // AGENTS.md sits BELOW the recorded root (depth 4 under the floor).
+        std::fs::create_dir_all(dir.join("wt").join("checkout-a").join(".git")).unwrap();
+        std::fs::write(dir.join("wt").join("checkout-a").join("AGENTS.md"), "law\n").unwrap();
+        std::fs::create_dir_all(dir.join("wt").join("checkout-a").join("subproject")).unwrap();
+        std::fs::write(
+            dir.join("wt")
+                .join("checkout-a")
+                .join("subproject")
+                .join("AGENTS.md"),
+            "nested law\n",
+        )
+        .unwrap();
+        for i in 0..40 {
+            std::fs::create_dir_all(
+                dir.join("wt")
+                    .join("checkout-a")
+                    .join("target")
+                    .join(format!("b{i}")),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(
+            dir.join("wt")
+                .join("checkout-b")
+                .join(".agents")
+                .join("rules"),
+        )
+        .unwrap();
+        // .worktrees/<name> (depth 2).
+        std::fs::create_dir_all(dir.join(".worktrees").join("wt-1").join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".worktrees").join("wt-1").join("AGENTS.md"),
+            "law\n",
+        )
+        .unwrap();
+        // Scratch + dependency trees at the top level (pruned by name).
+        for i in 0..60 {
+            std::fs::create_dir_all(dir.join("node_modules").join(format!("n{i}"))).unwrap();
+            std::fs::create_dir_all(dir.join(format!("scratch-{i}"))).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn shallow_scan_finds_the_roots_without_descending_into_them() {
+        let dir = prod_shaped_floor("zc-rules-shallow");
+        let started = std::time::Instant::now();
+        let outcome = walk_floor_bounded(&dir, SHALLOW_ROOT_SCAN_DEPTH, WalkBudget::production());
+        let walk_ms = started.elapsed().as_millis();
+
+        // The depth≤3 root set, found WITHOUT descending into any checkout.
+        // Roots: alpha/beta/gamma (top level), wt/checkout-a (.git),
+        // .worktrees/wt-1 (.git), wt/checkout-b (.agents/rules) = 6.
+        let root_names: Vec<String> = outcome
+            .roots
+            .iter()
+            .filter_map(|r| r.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        assert_eq!(
+            root_names.len(),
+            6,
+            "exactly the six shallow roots: {root_names:?}"
+        );
+        for expected in ["alpha", "beta", "gamma", "checkout-a", "checkout-b", "wt-1"] {
+            assert!(
+                root_names.contains(&expected.to_string()),
+                "root {expected} discovered: {root_names:?}"
+            );
+        }
+        // Every root's OWN AGENTS.md is listed…
+        for name in ["alpha", "beta", "gamma"] {
+            assert!(
+                outcome
+                    .agents_md
+                    .iter()
+                    .any(|p| p.ends_with(format!("{name}/AGENTS.md"))),
+                "the root AGENTS.md of {name} is listed"
+            );
+        }
+        // …but the nested subproject AGENTS.md BELOW checkout-a is NOT: it
+        // comes from the in-play paths (collect_ancestral_markers).
+        assert!(
+            outcome
+                .agents_md
+                .iter()
+                .all(|p| !p.ends_with("subproject/AGENTS.md")),
+            "no marker below a recorded root was walked: {:?}",
+            outcome.agents_md
+        );
+        // The visit count is the shallow shell, orders of magnitude below
+        // the tree's real size (~370 dirs exist).
+        println!(
+            "shallow-scan fixture: dirs_present=370+ visited_dirs={} visited_entries={} walk_ms={walk_ms}",
+            outcome.visited_dirs, outcome.visited_entries
+        );
+        assert!(
+            outcome.visited_dirs < 90,
+            "the scan stayed in the shallow shell: visited_dirs={}",
+            outcome.visited_dirs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_ancestral_markers_walks_up_from_in_play_paths() {
+        let dir = prod_shaped_floor("zc-rules-ancestral");
+        let checkout = dir.join("wt").join("checkout-a");
+        let seed = checkout.join("subproject").join("src.rs");
+        std::fs::write(&seed, "fn main() {}\n").unwrap();
+
+        let (roots, agents_md) = collect_ancestral_markers(&dir, &[seed]);
+
+        // The ancestor chain (subproject → checkout-a → wt → floor) yields
+        // the nested AGENTS.md files AND the root on that chain.
+        assert!(
+            agents_md
+                .iter()
+                .any(|p| p.ends_with("subproject/AGENTS.md")),
+            "the subproject's nested AGENTS.md is discovered on demand: {agents_md:?}"
+        );
+        assert!(
+            agents_md
+                .iter()
+                .any(|p| p.ends_with("checkout-a/AGENTS.md")),
+            "the root's own AGENTS.md is on the chain: {agents_md:?}"
+        );
+        assert!(
+            roots.iter().any(|r| r.ends_with("checkout-a")),
+            "the checkout root is recorded from the chain: {roots:?}"
+        );
+        assert!(
+            !agents_md.iter().any(|p| p.ends_with("alpha/AGENTS.md")),
+            "unrelated roots are not collected: {agents_md:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── Per-file body cache (rules-body-cache) ──────────────────────
 
     /// Build one rules file's text with a distinct name + description. The
@@ -4816,15 +5573,26 @@ mod tests {
 
         // Both roots resolved (workspace floor + the inner git repo).
         let mut discovery = DiscoveryAgg::default();
-        let agents =
-            hook.discover_agents_md_from_roots(vec![ws.clone(), repo.clone()], &ws, &mut discovery, None);
+        let agents = hook.discover_agents_md_from_roots(
+            vec![ws.clone(), repo.clone()],
+            &ws,
+            &[],
+            &mut discovery,
+            None,
+        );
         // The repo-root AGENTS.md must be classified as a repo root.
         let root = agents
             .iter()
             .find(|a| a.path.to_string_lossy().ends_with("/checkout/AGENTS.md"));
-        assert!(root.is_some(), "the checkout's root AGENTS.md must be discovered; got {agents:?}");
+        assert!(
+            root.is_some(),
+            "the checkout's root AGENTS.md must be discovered; got {agents:?}"
+        );
         let root = root.unwrap();
-        assert!(root.is_root, "repo-root AGENTS.md must be is_root=true; got {agents:?}");
+        assert!(
+            root.is_root,
+            "repo-root AGENTS.md must be is_root=true; got {agents:?}"
+        );
         assert!(
             root.scope.starts_with("repo:"),
             "repo-root AGENTS.md must carry a repo: scope, got {}",
