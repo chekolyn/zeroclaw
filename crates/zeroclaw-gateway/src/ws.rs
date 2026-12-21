@@ -288,7 +288,12 @@ pub async fn handle_ws_chat(
 pub(crate) fn websocket_ping_interval(
     config: &zeroclaw_config::schema::Config,
 ) -> Option<tokio::time::Interval> {
-    let seconds = config.gateway.websocket_ping_interval_secs;
+    websocket_ping_interval_for(config.gateway.websocket_ping_interval_secs)
+}
+
+/// The ping cadence for a period in seconds: `None` when pings are disabled
+/// (0) or the period cannot build a portable timer.
+fn websocket_ping_interval_for(seconds: u64) -> Option<tokio::time::Interval> {
     if seconds == 0 {
         return None;
     }
@@ -1011,22 +1016,26 @@ async fn handle_socket(
                         }
                     };
                     if let Some(_turn_lease) = turn_lease {
-                        let acquired =
-                            match acquire_turn_permit(&state, &session_key, &mut session_watch)
-                                .await
-                            {
-                                Ok(acquired) => acquired,
-                                Err(code) => {
-                                    close_with(
-                                        &mut sender,
-                                        &mut receiver,
-                                        code,
-                                        "dashboard session ended",
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            };
+                        let acquired = match acquire_turn_permit(
+                            &state,
+                            &session_key,
+                            &mut session_watch,
+                            &mut sender,
+                        )
+                        .await
+                        {
+                            Ok(acquired) => acquired,
+                            Err(wait_close) => {
+                                close_with(
+                                    &mut sender,
+                                    &mut receiver,
+                                    wait_close.code,
+                                    wait_close.reason,
+                                )
+                                .await;
+                                return;
+                            }
+                        };
                         let _session_guard = match acquired {
                             Ok(guard) => guard,
                             Err(e) => {
@@ -1252,15 +1261,26 @@ async fn handle_socket(
                 };
 
                 // Acquire session lock to serialize concurrent turns
-                let acquired =
-                    match acquire_turn_permit(&state, &session_key, &mut session_watch).await {
-                        Ok(acquired) => acquired,
-                        Err(code) => {
-                            close_with(&mut sender, &mut receiver, code, "dashboard session ended")
-                                .await;
-                            break;
-                        }
-                    };
+                let acquired = match acquire_turn_permit(
+                    &state,
+                    &session_key,
+                    &mut session_watch,
+                    &mut sender,
+                )
+                .await
+                {
+                    Ok(acquired) => acquired,
+                    Err(wait_close) => {
+                        close_with(
+                            &mut sender,
+                            &mut receiver,
+                            wait_close.code,
+                            wait_close.reason,
+                        )
+                        .await;
+                        break;
+                    }
+                };
                 let _session_guard = match acquired {
                     Ok(guard) => guard,
                     Err(e) => {
@@ -1386,29 +1406,144 @@ async fn handle_socket(
     }
 }
 
+/// Why the permit wait ended with no permit to hand back: the turn would be
+/// admitted to a socket (or its dashboard session) that can no longer take
+/// it. `code` and `reason` close the socket with.
+#[derive(Debug, PartialEq, Eq)]
+struct WaitClose {
+    code: u16,
+    reason: &'static str,
+}
+
+/// How long a queued waiter waits before the client is told its turn was
+/// accepted and is queued behind a running one (spec #2984 S1 — patience
+/// without feedback was ruled a regression: the owner's complaint IS the
+/// silence). Short enough to fire well inside one keepalive cycle at the
+/// default 30s ping interval, and below the post-cure agent turn p50
+/// (~3.8s), so most queued turns announce themselves.
+const QUEUED_FRAME_AFTER: Duration = Duration::from_secs(2);
+
 /// Wait for the permit that serializes a session's turns, for as long as the
-/// dashboard session behind the socket still admits it, then check it once
-/// more: the wait can outlast the session or its access. `Err` carries the
-/// code to close the socket with.
-async fn acquire_turn_permit(
+/// dashboard session behind the socket still admits it and the socket itself
+/// lives, then check it once more: the wait can outlast the session or its
+/// access. `Err` carries the close to end the socket with.
+///
+/// While this await runs, the socket's main loop — and with it its ping arm
+/// — is not running. The wait therefore runs the same ping cadence itself:
+/// the client's keepalive is fed while it waits (the repro's 1011 death was
+/// the client seeing silence for a whole keepalive cycle mid-wait), and each
+/// tick doubles as the socket-closed branch (spec #2984 S1): a client that
+/// closed its end surfaces as a failed send at the next tick, which cancels
+/// the waiter before it could admit a turn nobody will see.
+///
+/// Accepted-risk note (spec #2984's sanctioned alternative, recorded because
+/// the ping arm only detects a closed send path): an unclosed waiter burns
+/// one slot until its timeout and may admit one orphaned turn; a client
+/// whose keepalive requires pongs for its own pings — they go unanswered
+/// while the wait runs — may still kill the socket mid-wait; and an abort or
+/// cancel frame the client sends while queued sits unread until admission
+/// (the wait does not drain the socket — a drained frame would be lost or
+/// would change what the admitted turn steers on), so the interactive
+/// patience widens that window from the base 30s to its own timeout.
+/// Bounded by the per-acquire timeout and the depth guard; measured by S3b
+/// before any depth reduction.
+async fn acquire_turn_permit<S>(
     state: &AppState,
     session_key: &str,
     session_watch: &mut Option<crate::dashboard_session::SessionWatch>,
-) -> Result<Result<crate::session_queue::SessionGuard, crate::session_queue::SessionQueueError>, u16>
+    sender: &mut S,
+) -> Result<
+    Result<crate::session_queue::SessionGuard, crate::session_queue::SessionQueueError>,
+    WaitClose,
+>
+where
+    S: futures_util::Sink<Message> + Unpin,
 {
-    // While this await runs, the socket's select loop — and with it its ping
-    // arm — is not running: a permit wait of a keepalive cycle or more is a
-    // cycle the client saw server silence for (the repro's 1011 shape). The
-    // wait length is recorded so the responsiveness diagnosis sees the stall
-    // server-side, before the client's keepalive math kills the socket.
-    let ping_interval_secs = state.config.read().gateway.websocket_ping_interval_secs;
+    // The queue policy and the ping cadence are read under one config guard;
+    // neither is re-resolved mid-wait (the wait is bounded by the timeout it
+    // starts with).
+    let (params, ping_interval, ping_interval_secs) = {
+        let gateway = &state.config.read().gateway;
+        (
+            session_queue_params(gateway, session_key),
+            websocket_ping_interval_for(gateway.websocket_ping_interval_secs),
+            gateway.websocket_ping_interval_secs,
+        )
+    };
     let started = std::time::Instant::now();
-    let acquired = tokio::select! {
-        biased;
-        code = crate::dashboard_session::session_lost(&mut *session_watch, state) => {
-            return Err(code);
+    let mut acquire_fut = std::pin::pin!(state.session_queue.acquire_with(session_key, params));
+    let mut ping_interval = ping_interval;
+    // The queued-state frame fires once, when the wait outlives the
+    // threshold; after that the arm is disabled and the waiter stays silent
+    // until it is admitted or rejected.
+    let mut queued_notice = std::pin::pin!(tokio::time::sleep_until(
+        tokio::time::Instant::now() + QUEUED_FRAME_AFTER
+    ));
+    let mut frame_sent = false;
+    let acquired = loop {
+        tokio::select! {
+            biased;
+            code = crate::dashboard_session::session_lost(&mut *session_watch, state) => {
+                return Err(WaitClose { code, reason: "dashboard session ended" });
+            }
+            acquired = &mut acquire_fut => break acquired,
+            _ = tick_websocket_ping(&mut ping_interval) => {
+                // A peer-gone send is the socket-closed branch: cancel before
+                // admitting. A send that merely stalls (a reader that stopped
+                // reading) is not proof the client left; the frame stays
+                // queued and the wait continues.
+                let sent = tokio::time::timeout(
+                    WS_CLOSE_HANDSHAKE_GRACE,
+                    sender.send(Message::Ping(Vec::new().into())),
+                )
+                .await;
+                if matches!(sent, Ok(Err(_))) {
+                    return Err(WaitClose {
+                        code: WS_CLOSE_GOING_AWAY,
+                        reason: "client disconnected while queued",
+                    });
+                }
+            }
+            _ = &mut queued_notice, if !frame_sent => {
+                frame_sent = true;
+                let pending = state.session_queue.queue_depth(session_key).await;
+                // The message is an English literal on purpose: the dashboard
+                // renders its own text for the `queued` type
+                // (`agent.turn_queued` in web/src/lib/i18n.ts), and a new
+                // Fluent key here would be new functionality in the
+                // zeroclaw-runtime holding crate, which its AGENTS.md forbids
+                // without a recorded exception. The literal matches the
+                // adjacent queue-error frames, which also send untranslated
+                // `SessionQueueError` text.
+                let frame = serde_json::json!({
+                    "type": "queued",
+                    "message": "Accepted — queued behind a running turn",
+                    "code": "SESSION_QUEUED"
+                });
+                let sent = tokio::time::timeout(
+                    WS_CLOSE_HANDSHAKE_GRACE,
+                    sender.send(Message::Text(frame.to_string().into())),
+                )
+                .await;
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "session_key": session_key,
+                            "waited_secs": started.elapsed().as_secs_f64(),
+                            "timeout_secs": params.lock_timeout.as_secs(),
+                            "queue_depth": pending,
+                        })),
+                    "session turn queued behind a running turn"
+                );
+                if matches!(sent, Ok(Err(_))) {
+                    return Err(WaitClose {
+                        code: WS_CLOSE_GOING_AWAY,
+                        reason: "client disconnected while queued",
+                    });
+                }
+            }
         }
-        acquired = state.session_queue.acquire(session_key) => acquired,
     };
     let waited = started.elapsed();
     if ping_interval_secs > 0 && waited >= Duration::from_secs(ping_interval_secs) {
@@ -1425,7 +1560,12 @@ async fn acquire_turn_permit(
         );
     }
     if acquired.is_ok() {
-        crate::dashboard_session::session_admits_now(session_watch, state).await?;
+        crate::dashboard_session::session_admits_now(session_watch, state)
+            .await
+            .map_err(|code| WaitClose {
+                code,
+                reason: "dashboard session ended",
+            })?;
     }
     Ok(acquired)
 }
@@ -1515,6 +1655,34 @@ async fn session_queue_pending_depth(
         crate::session_queue::SessionQueueError::Timeout { .. } => {
             queue.queue_depth(session_key).await
         }
+    }
+}
+
+/// The per-acquire queue policy for a session key (spec #2984 S1): the
+/// WS/dashboard interactive class (`gw_` keys, via [`session_key_class`])
+/// waits on the derived interactive patience; every other key keeps the base
+/// timeout. Depth is the shared `[gateway] session_queue_depth` for both
+/// classes — the depth-4 cut was rejected as a capacity regression, because
+/// the pending check runs pre-wait and every viewer message and retry burns
+/// a slot on arrival.
+///
+/// The profile is chosen at the WS acquire site alone. The API/RPC acquire
+/// surfaces act on the same `gw_` keys through the queue's base defaults
+/// (`SessionActorQueue::acquire`): an HTTP caller waiting on a busy session
+/// is rejected on the base clock rather than given the interactive patience —
+/// the repro class is the WS wait, and that keeps the HTTP surface's failure
+/// mode fast and explicit.
+fn session_queue_params(
+    gateway: &zeroclaw_config::schema::GatewayConfig,
+    session_key: &str,
+) -> crate::session_queue::SessionQueueParams {
+    crate::session_queue::SessionQueueParams {
+        max_queue_depth: gateway.session_queue_depth,
+        lock_timeout: Duration::from_secs(if session_key_class(session_key) == "gw" {
+            gateway.session_queue_interactive_timeout_secs
+        } else {
+            gateway.session_queue_timeout_secs
+        }),
     }
 }
 
@@ -4627,10 +4795,10 @@ data: {\"type\":\"message_stop\"}\n\n",
         fixture.shutdown();
     }
 
-    /// A permit wait of a keepalive cycle or more means the socket's pump
-    /// sent no pings for that long — the repro's 1011 shape. The stall
-    /// record fires server-side when the wait ends, before the client's
-    /// keepalive math would kill the socket.
+    /// A permit wait of a keepalive cycle or more means the socket's main
+    /// pump parked its ping arm for that long (the wait feeds its own ping
+    /// cadence now, so the client is not left in silence — the record is the
+    /// stall's server-side trace, not the client's death certificate).
     ///
     /// Driven at `acquire_turn_permit` itself (the detection lives there):
     /// a keepalive cycle of 1s, a permit held by another acquirer, a wait
@@ -4653,8 +4821,11 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         let permit_state = state.clone();
         let mut watch = None;
+        let sink = WaitTestSink::new();
+        let reader = sink.clone();
         let waiter = zeroclaw_spawn::spawn!(async move {
-            acquire_turn_permit(&permit_state, session_key, &mut watch).await
+            let mut sink = sink;
+            acquire_turn_permit(&permit_state, session_key, &mut watch, &mut sink).await
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while state.session_queue.queue_depth(session_key).await < 2 {
@@ -4664,8 +4835,17 @@ data: {\"type\":\"message_stop\"}\n\n",
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Hold the wait past one keepalive cycle.
+        // Hold the wait past one keepalive cycle but short of the queued
+        // frame's threshold: the waiter is admitted before it ever owed the
+        // client a queued-state frame.
         tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !reader
+                .texts()
+                .iter()
+                .any(|text| text.contains("SESSION_QUEUED")),
+            "a waiter admitted before the threshold gets no queued frame"
+        );
 
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
@@ -4675,7 +4855,7 @@ data: {\"type\":\"message_stop\"}\n\n",
 
         drop(holder);
         let acquired = waiter.await.expect("the permit wait completes");
-        acquired.expect("the waiter is admitted once the permit frees");
+        drop(acquired.expect("the waiter is admitted once the permit frees"));
 
         let row = wait_for_log_session_event(
             &mut rx,
@@ -4693,6 +4873,278 @@ data: {\"type\":\"message_stop\"}\n\n",
             "the row names the cycle that was missed"
         );
         zeroclaw_log::clear_broadcast_hook();
+    }
+
+    /// A `Sink<Message>` for driving `acquire_turn_permit` without a socket:
+    /// every frame sent lands in `frames`, and once `fail` is set the sends
+    /// fail the way a peer-gone socket's do — the socket-closed branch's
+    /// trigger.
+    #[derive(Clone)]
+    struct WaitTestSink {
+        frames: Arc<parking_lot::Mutex<Vec<Message>>>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl WaitTestSink {
+        fn new() -> Self {
+            Self {
+                frames: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn texts(&self) -> Vec<String> {
+            self.frames
+                .lock()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Text(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl futures_util::Sink<Message> for WaitTestSink {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self
+                .get_mut()
+                .fail
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return std::task::Poll::Ready(Err(axum::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "test sink closed",
+                ))));
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.get_mut().frames.lock().push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// S1 (spec #2984): once the wait outlives the queued-frame threshold,
+    /// the client is told its turn was accepted and is queued behind a
+    /// running one — the feedback whose absence was the owner's complaint.
+    #[tokio::test]
+    async fn a_waiter_past_the_queue_threshold_receives_the_queued_frame() {
+        let state = crate::api::tests::test_state(zeroclaw_config::schema::Config::default());
+        let session_key = "gw_queued-frame";
+        let _holder = state.session_queue.acquire(session_key).await.unwrap();
+
+        let permit_state = state.clone();
+        let mut watch = None;
+        let sink = WaitTestSink::new();
+        let reader = sink.clone();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            let mut sink = sink;
+            acquire_turn_permit(&permit_state, session_key, &mut watch, &mut sink).await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !reader
+            .texts()
+            .iter()
+            .any(|text| text.contains("SESSION_QUEUED"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queued frame never fired; texts so far: {:?}",
+                reader.texts()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let frame: serde_json::Value = serde_json::from_str(
+            reader
+                .texts()
+                .iter()
+                .find(|text| text.contains("SESSION_QUEUED"))
+                .expect("the queued frame is present"),
+        )
+        .expect("the queued frame is JSON");
+        assert_eq!(frame["type"], "queued");
+        assert_eq!(frame["code"], "SESSION_QUEUED");
+
+        drop(_holder);
+        let acquired = waiter.await.expect("the wait completes");
+        drop(acquired.expect("the waiter is admitted once the permit frees"));
+        assert_eq!(
+            reader
+                .texts()
+                .iter()
+                .filter(|text| text.contains("SESSION_QUEUED"))
+                .count(),
+            1,
+            "the queued frame fires at most once per wait"
+        );
+    }
+
+    /// S1's socket-closed branch: once the client's send path is gone, the
+    /// next ping tick cancels the waiter — its registration releases, so no
+    /// slot burns until timeout and no orphaned turn is admitted.
+    #[tokio::test]
+    async fn a_client_gone_while_queued_cancels_the_waiter() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.websocket_ping_interval_secs = 1;
+        let state = crate::api::tests::test_state(config);
+        let session_key = "gw_queued-cancel";
+        let holder = state.session_queue.acquire(session_key).await.unwrap();
+
+        let permit_state = state.clone();
+        let mut watch = None;
+        let sink = WaitTestSink::new();
+        let reader = sink.clone();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            let mut sink = sink;
+            acquire_turn_permit(&permit_state, session_key, &mut watch, &mut sink).await
+        });
+
+        // Hold until the queued frame fired: the waiter is registered, past
+        // the threshold, and still waiting.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !reader
+            .texts()
+            .iter()
+            .any(|text| text.contains("SESSION_QUEUED"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queued frame never fired"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The peer goes away: the next ping tick's send fails and cancels.
+        reader
+            .fail
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the wait ends promptly once the peer is gone");
+        let Ok(Err(close)) = outcome else {
+            panic!("the client-gone wait must not hand back a permit");
+        };
+        assert_eq!(
+            close,
+            WaitClose {
+                code: WS_CLOSE_GOING_AWAY,
+                reason: "client disconnected while queued",
+            }
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "detection rides the next ping tick, not the queue timeout"
+        );
+        // The cancelled waiter released its registration: only the holder is
+        // left on the slot.
+        assert_eq!(state.session_queue.queue_depth(session_key).await, 1);
+        drop(holder);
+    }
+
+    /// The interactive class waits on the derived patience: this shortens it
+    /// via config and proves the profile's clock — not the 30s base timeout —
+    /// governs a `gw_` acquire.
+    #[tokio::test]
+    async fn an_interactive_wait_times_out_on_its_own_clock() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.session_queue_interactive_timeout_secs = 1;
+        let state = crate::api::tests::test_state(config);
+        let session_key = "gw_interactive-timeout";
+        let _holder = state.session_queue.acquire(session_key).await.unwrap();
+
+        let permit_state = state.clone();
+        let mut watch = None;
+        let sink = WaitTestSink::new();
+        let started = std::time::Instant::now();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            let mut sink = sink;
+            acquire_turn_permit(&permit_state, session_key, &mut watch, &mut sink).await
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the interactive wait completes well inside the test budget");
+        let Ok(Ok(Err(crate::session_queue::SessionQueueError::Timeout { .. }))) = outcome else {
+            panic!("the interactive waiter must time out on its own clock");
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the shortened interactive patience governs, not the 30s base timeout"
+        );
+    }
+
+    /// Keys not carrying `gw_` keep the base clock: shortening IT via config
+    /// times this wait out, while the interactive patience would not.
+    #[tokio::test]
+    async fn a_non_interactive_wait_times_out_on_the_base_clock() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.session_queue_timeout_secs = 1;
+        let state = crate::api::tests::test_state(config);
+        let session_key = "webhook-class-session";
+        let _holder = state.session_queue.acquire(session_key).await.unwrap();
+
+        let permit_state = state.clone();
+        let mut watch = None;
+        let sink = WaitTestSink::new();
+        let started = std::time::Instant::now();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            let mut sink = sink;
+            acquire_turn_permit(&permit_state, session_key, &mut watch, &mut sink).await
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the base-class wait completes well inside the test budget");
+        let Ok(Ok(Err(crate::session_queue::SessionQueueError::Timeout { .. }))) = outcome else {
+            panic!("the base-class waiter must time out on the base clock");
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the shortened base timeout governs, not the interactive patience"
+        );
+    }
+
+    /// The class split lives in the params: `gw_` keys get the interactive
+    /// patience, every other key the base timeout, and both get the shared
+    /// depth.
+    #[test]
+    fn session_queue_params_split_the_surface_classes() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.gateway.session_queue_depth = 5;
+        config.gateway.session_queue_timeout_secs = 7;
+        config.gateway.session_queue_interactive_timeout_secs = 9;
+
+        let interactive = session_queue_params(&config.gateway, "gw_abc");
+        assert_eq!(interactive.max_queue_depth, 5);
+        assert_eq!(interactive.lock_timeout, Duration::from_secs(9));
+
+        let base = session_queue_params(&config.gateway, "webhook-other");
+        assert_eq!(base.max_queue_depth, 5);
+        assert_eq!(base.lock_timeout, Duration::from_secs(7));
     }
 
     /// The close record is RAII: however the chat handler exits, the row is

@@ -85,6 +85,21 @@ impl std::fmt::Display for SessionQueueError {
 
 impl std::error::Error for SessionQueueError {}
 
+/// The per-acquire queue policy: the pending-depth bound and the permit-wait
+/// timeout one acquire is subject to. The slot map is shared across every
+/// acquire; the policy rides each acquire (spec #2984 S1 — one queue,
+/// per-acquire params: the interactive and default surface classes differ in
+/// patience, not in slots, and the single-permit-per-slot invariant is
+/// untouched).
+#[derive(Debug, Clone, Copy)]
+pub struct SessionQueueParams {
+    /// Pending-request bound this acquire is admitted under (the pre-wait
+    /// check against the slot's pending count).
+    pub max_queue_depth: usize,
+    /// How long this acquire may wait for the slot's permit.
+    pub lock_timeout: Duration,
+}
+
 impl SessionActorQueue {
     /// Create a new queue with the given limits.
     pub fn new(max_queue_depth: usize, lock_timeout_secs: u64, idle_ttl_secs: u64) -> Self {
@@ -97,6 +112,15 @@ impl SessionActorQueue {
             next_generation: AtomicU64::new(0),
             #[cfg(test)]
             registration_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// This queue's own limits as per-acquire params: what [`Self::acquire`]
+    /// applies when the caller passes no policy of its own.
+    pub fn params(&self) -> SessionQueueParams {
+        SessionQueueParams {
+            max_queue_depth: self.max_queue_depth,
+            lock_timeout: self.lock_timeout,
         }
     }
 
@@ -121,8 +145,27 @@ impl SessionActorQueue {
     }
 
     /// Acquire exclusive access to a session. Blocks until the session is free
-    /// or the timeout expires. Returns a guard that releases on drop.
+    /// or the queue's own timeout expires. Returns a guard that releases on
+    /// drop.
     pub async fn acquire(&self, session_id: &str) -> Result<SessionGuard, SessionQueueError> {
+        self.acquire_with(session_id, self.params()).await
+    }
+
+    /// Acquire exclusive access to a session under `params`' policy. Blocks
+    /// until the session is free or `params.lock_timeout` expires; the
+    /// pre-wait pending check applies `params.max_queue_depth`. The slot map
+    /// and the one permit per slot are shared with every other acquire.
+    ///
+    /// Dropping this future before it resolves — including cancellation by a
+    /// caller's `select!` arm — releases the pending registration
+    /// (`PendingRegistration`'s `Drop`), so a cancelled waiter never leaves a
+    /// counted slot behind. The WS permit wait's client-gone branch relies on
+    /// that property.
+    pub async fn acquire_with(
+        &self,
+        session_id: &str,
+        params: SessionQueueParams,
+    ) -> Result<SessionGuard, SessionQueueError> {
         let registration = {
             let mut slots = self.slots.lock().await;
             let slot = slots
@@ -150,7 +193,7 @@ impl SessionActorQueue {
             // remove this slot before it sees the pending request.
             let current = slot.pending.fetch_add(1, Ordering::Relaxed);
             let registration = PendingRegistration { slot };
-            if current >= self.max_queue_depth {
+            if current >= params.max_queue_depth {
                 return Err(SessionQueueError::QueueFull {
                     session_id: session_id.to_string(),
                     depth: current,
@@ -160,9 +203,9 @@ impl SessionActorQueue {
             registration
         };
 
-        // Acquire owned permit with timeout
+        // Acquire owned permit with the acquire's own timeout
         let sem = registration.slot.semaphore.clone();
-        match tokio::time::timeout(self.lock_timeout, sem.acquire_owned()).await {
+        match tokio::time::timeout(params.lock_timeout, sem.acquire_owned()).await {
             Ok(Ok(permit)) => {
                 *registration.slot.last_active.lock().await = Instant::now();
                 Ok(SessionGuard {
@@ -357,5 +400,125 @@ mod tests {
 
         drop(guard);
         assert_eq!(queue.queue_depth("s1").await, 0);
+    }
+
+    // ── S1 (spec #2984): per-acquire params ─────────────────────────────
+
+    #[tokio::test]
+    async fn per_acquire_timeout_overrides_the_queue_default() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let _guard = queue.acquire("s1").await.unwrap();
+
+        let waiter_queue = queue.clone();
+        // Measured from before the spawn: the 1s clock starts when the
+        // waiter's acquire registers, which precedes any spin this test does.
+        let spawned_at = Instant::now();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            waiter_queue
+                .acquire_with(
+                    "s1",
+                    SessionQueueParams {
+                        max_queue_depth: 8,
+                        lock_timeout: Duration::from_secs(1),
+                    },
+                )
+                .await
+        });
+        while queue.queue_depth("s1").await < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let result = waiter.await.expect("the waiter completes");
+        assert!(matches!(result, Err(SessionQueueError::Timeout { .. })));
+        assert!(
+            spawned_at.elapsed() >= Duration::from_millis(900),
+            "the per-acquire timeout governs the wait"
+        );
+        assert!(
+            spawned_at.elapsed() < Duration::from_secs(10),
+            "the queue's 30s default must not govern a per-acquire 1s timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_acquire_depth_overrides_the_queue_default() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let _guard = queue.acquire("s1").await.unwrap();
+
+        let waiter_queue = queue.clone();
+        let waiter = zeroclaw_spawn::spawn!(async move {
+            waiter_queue
+                .acquire_with(
+                    "s1",
+                    SessionQueueParams {
+                        max_queue_depth: 2,
+                        lock_timeout: Duration::from_secs(30),
+                    },
+                )
+                .await
+        });
+        while queue.queue_depth("s1").await < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let rejected = queue
+            .acquire_with(
+                "s1",
+                SessionQueueParams {
+                    max_queue_depth: 2,
+                    lock_timeout: Duration::from_secs(30),
+                },
+            )
+            .await;
+        assert!(
+            matches!(rejected, Err(SessionQueueError::QueueFull { depth: 2, .. })),
+            "the per-acquire depth governs the pre-wait check; the queue's own 8 would admit this"
+        );
+
+        drop(_guard);
+        let _admitted = waiter
+            .await
+            .expect("the waiter completes")
+            .expect("admitted");
+    }
+
+    #[tokio::test]
+    async fn two_param_classes_share_one_slot() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let _guard = queue.acquire("s1").await.unwrap();
+
+        let base_queue = queue.clone();
+        let base = zeroclaw_spawn::spawn!(async move { base_queue.acquire("s1").await });
+        let interactive_queue = queue.clone();
+        let interactive = zeroclaw_spawn::spawn!(async move {
+            interactive_queue
+                .acquire_with(
+                    "s1",
+                    SessionQueueParams {
+                        max_queue_depth: 8,
+                        lock_timeout: Duration::from_secs(1),
+                    },
+                )
+                .await
+        });
+        while queue.queue_depth("s1").await < 3 {
+            tokio::task::yield_now().await;
+        }
+
+        let started = Instant::now();
+        let result = interactive.await.expect("the interactive waiter completes");
+        assert!(matches!(result, Err(SessionQueueError::Timeout { .. })));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the interactive class times out on its own clock, not the slot's 30s default"
+        );
+
+        // The base class is still waiting under the queue's 30s clock; the
+        // shared slot serves both until the holder releases.
+        drop(_guard);
+        let _admitted = base
+            .await
+            .expect("the base waiter completes")
+            .expect("admitted");
     }
 }

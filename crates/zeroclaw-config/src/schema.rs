@@ -7959,6 +7959,19 @@ pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
 /// mistyped config from allocating an unbounded per-turn channel.
 pub const GATEWAY_STEERING_QUEUE_DEPTH_MAX: usize = 4_096;
 
+/// Upper bound for `[gateway] session_queue_depth`. Each pending turn holds a
+/// registration on the session's slot; this keeps a mistyped config from
+/// growing the per-session pending set without bound.
+pub const GATEWAY_SESSION_QUEUE_DEPTH_MAX: usize = 1_024;
+
+/// Upper bound for the `[gateway] session_queue_timeout_secs` and
+/// `session_queue_interactive_timeout_secs` acquire waits. An hour of silent
+/// waiting is the outage shape, not a policy.
+pub const GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX: u64 = 3_600;
+
+/// Upper bound for `[gateway] session_queue_idle_ttl_secs`.
+pub const GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX: u64 = 86_400;
+
 /// Gateway server configuration (`[gateway]` section).
 ///
 /// Controls the HTTP gateway for webhook and pairing endpoints.
@@ -8051,7 +8064,8 @@ pub struct GatewayConfig {
     /// Send WebSocket ping frames every N seconds to keep dashboard chat
     /// connections alive. Range:
     /// `0..=GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS`. 0 = disabled. Default: 30.
-    /// The value is read when each WebSocket connection opens; changing it
+    /// The value is read when each WebSocket connection opens (the permit
+    /// wait's own ping cadence reads it live per wait); changing it
     /// requires reconnecting clients (or restarting the gateway) to affect
     /// existing connections.
     #[serde(default = "default_gateway_websocket_ping_interval_secs")]
@@ -8065,6 +8079,46 @@ pub struct GatewayConfig {
     /// pre-config hardcoded cap of 32; spec #2984 S2).
     #[serde(default = "default_gateway_steering_queue_depth")]
     pub steering_queue_depth: usize,
+
+    /// How many pending turn requests one session's serialization queue may
+    /// hold before it rejects with `SESSION_QUEUE_FULL`. Applies to every
+    /// surface class; the pre-wait pending check counts the running turn too,
+    /// so every viewer message and retry burns a slot on arrival (spec #2984
+    /// S1: the depth-4 cut was rejected as a capacity regression for the
+    /// dashboard's many-viewers-on-one-key pattern). Range:
+    /// `1..=GATEWAY_SESSION_QUEUE_DEPTH_MAX`. Default: 8 (the pre-config
+    /// hardcoded depth).
+    #[serde(default = "default_gateway_session_queue_depth")]
+    pub session_queue_depth: usize,
+
+    /// How long a turn acquire for a session key NOT carrying the gateway
+    /// `gw_` prefix (the webhook/API/RPC class) may wait for the session's
+    /// permit before `SESSION_QUEUE_TIMEOUT`. Range:
+    /// `1..=GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX`. Default: 30 (the
+    /// pre-config hardcoded timeout). Interactive `gw_` sessions wait on
+    /// `session_queue_interactive_timeout_secs` instead.
+    #[serde(default = "default_gateway_session_queue_timeout_secs")]
+    pub session_queue_timeout_secs: u64,
+
+    /// How long a turn acquire for a WS/dashboard session key (`gw_` prefix)
+    /// may wait for the session's permit before `SESSION_QUEUE_TIMEOUT` — the
+    /// interactive patience (spec #2984 S1). Range:
+    /// `1..=GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX`. Default: 90, derived
+    /// from the observed data rather than picked by feel: the agent turn
+    /// duration p50 is ~3.8s post-cure (house Prometheus) and the observed
+    /// server stalls run ~50s (the Dec 20-21 repro), so a queued waiter must
+    /// tolerate one full stall plus a full depth-8 queue of p50 turns —
+    /// ~50s + 8 × 3.8s ≈ 80s — shipped as 90s with headroom. The pre-config
+    /// hardcoded 30s died queued waiters mid-stall.
+    #[serde(default = "default_gateway_session_queue_interactive_timeout_secs")]
+    pub session_queue_interactive_timeout_secs: u64,
+
+    /// How long an idle session slot stays in the serialization queue's map
+    /// before the eviction pass drops it (slots with pending requests are
+    /// never evicted). Range: `1..=GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX`.
+    /// Default: 600 (the pre-config hardcoded TTL).
+    #[serde(default = "default_gateway_session_queue_idle_ttl_secs")]
+    pub session_queue_idle_ttl_secs: u64,
 
     /// Pairing-code generation policy (`[gateway.pairing_code]`). The one
     /// source of truth for the length and character family of every code
@@ -8146,6 +8200,26 @@ fn default_gateway_steering_queue_depth() -> usize {
     128
 }
 
+/// Spec #2984 S1: the session queue's limits become config; the defaults
+/// reproduce the pre-config hardcoded 8/30s/600s.
+fn default_gateway_session_queue_depth() -> usize {
+    8
+}
+
+fn default_gateway_session_queue_timeout_secs() -> u64 {
+    30
+}
+
+/// The interactive patience, derived from the observed data (see the field's
+/// doc comment for the derivation).
+fn default_gateway_session_queue_interactive_timeout_secs() -> u64 {
+    90
+}
+
+fn default_gateway_session_queue_idle_ttl_secs() -> u64 {
+    600
+}
+
 fn default_gateway_host() -> String {
     "127.0.0.1".into()
 }
@@ -8207,6 +8281,11 @@ impl Default for GatewayConfig {
             session_ttl_hours: 0,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
             steering_queue_depth: default_gateway_steering_queue_depth(),
+            session_queue_depth: default_gateway_session_queue_depth(),
+            session_queue_timeout_secs: default_gateway_session_queue_timeout_secs(),
+            session_queue_interactive_timeout_secs:
+                default_gateway_session_queue_interactive_timeout_secs(),
+            session_queue_idle_ttl_secs: default_gateway_session_queue_idle_ttl_secs(),
             pairing_code: PairingCodePolicy::default(),
             pairing_dashboard: PairingDashboardConfig::default(),
             dashboard_sign_in: DashboardSignInConfig::default(),
@@ -25267,6 +25346,55 @@ impl Config {
             );
         }
 
+        // Session-queue limits (spec #2984 S1). Refused rather than clamped,
+        // so an operator who asks for a silent hour-long wait is told.
+        let session_queue_depth = self.gateway.session_queue_depth;
+        if session_queue_depth == 0 || session_queue_depth > GATEWAY_SESSION_QUEUE_DEPTH_MAX {
+            let path = "gateway.session_queue_depth";
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} = {session_queue_depth} is out of range; must be 1..={GATEWAY_SESSION_QUEUE_DEPTH_MAX}"
+            );
+        }
+
+        let session_queue_timeout_secs = self.gateway.session_queue_timeout_secs;
+        if session_queue_timeout_secs == 0
+            || session_queue_timeout_secs > GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX
+        {
+            let path = "gateway.session_queue_timeout_secs";
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} = {session_queue_timeout_secs} is out of range; must be 1..={GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX}"
+            );
+        }
+
+        let session_queue_interactive_timeout_secs =
+            self.gateway.session_queue_interactive_timeout_secs;
+        if session_queue_interactive_timeout_secs == 0
+            || session_queue_interactive_timeout_secs > GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX
+        {
+            let path = "gateway.session_queue_interactive_timeout_secs";
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} = {session_queue_interactive_timeout_secs} is out of range; must be 1..={GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX}"
+            );
+        }
+
+        let session_queue_idle_ttl_secs = self.gateway.session_queue_idle_ttl_secs;
+        if session_queue_idle_ttl_secs == 0
+            || session_queue_idle_ttl_secs > GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX
+        {
+            let path = "gateway.session_queue_idle_ttl_secs";
+            validation_bail!(
+                InvalidNumericRange,
+                path,
+                "{path} = {session_queue_idle_ttl_secs} is out of range; must be 1..={GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX}"
+            );
+        }
+
         // Pairing-code policy. Rejected at load rather than clamped
         // at generation, so an operator who asks for a weak pairing code is
         // told, not silently given a different one.
@@ -33713,6 +33841,194 @@ enabled = true
             .expect("steering depth upper bound must validate");
     }
 
+    // ── S1 (spec #2984): the session queue becomes config ───────────────
+
+    #[test]
+    async fn gateway_session_queue_defaults_keep_current_behavior() {
+        let config = Config::default();
+        assert_eq!(
+            config.gateway.session_queue_depth, 8,
+            "the depth default reproduces the pre-config hardcoded 8"
+        );
+        assert_eq!(
+            config.gateway.session_queue_timeout_secs, 30,
+            "the base timeout default reproduces the pre-config hardcoded 30s"
+        );
+        assert_eq!(
+            config.gateway.session_queue_idle_ttl_secs, 600,
+            "the idle TTL default reproduces the pre-config hardcoded 600s"
+        );
+    }
+
+    #[test]
+    async fn gateway_session_queue_interactive_timeout_defaults_to_the_derived_patience() {
+        let config = Config::default();
+        assert_eq!(
+            config.gateway.session_queue_interactive_timeout_secs, 90,
+            "the interactive patience is derived from the observed data: \
+             one ~50s stall + a full depth-8 queue of p50 ~3.8s turns ≈ 80s, \
+             shipped as 90s with headroom"
+        );
+    }
+
+    #[test]
+    async fn gateway_session_queue_keys_round_trip_through_toml() {
+        let config: Config = toml::from_str(
+            r#"
+            [gateway]
+            session_queue_depth = 12
+            session_queue_timeout_secs = 45
+            session_queue_interactive_timeout_secs = 120
+            session_queue_idle_ttl_secs = 900
+            "#,
+        )
+        .expect("session queue keys should parse from [gateway]");
+        assert_eq!(config.gateway.session_queue_depth, 12);
+        assert_eq!(config.gateway.session_queue_timeout_secs, 45);
+        assert_eq!(config.gateway.session_queue_interactive_timeout_secs, 120);
+        assert_eq!(config.gateway.session_queue_idle_ttl_secs, 900);
+
+        let serialized = toml::to_string(&config.gateway).expect("gateway serializes");
+        let reparsed: GatewayConfig =
+            toml::from_str(&serialized).expect("serialized gateway reparses");
+        assert_eq!(reparsed.session_queue_depth, 12);
+        assert_eq!(reparsed.session_queue_timeout_secs, 45);
+        assert_eq!(reparsed.session_queue_interactive_timeout_secs, 120);
+        assert_eq!(reparsed.session_queue_idle_ttl_secs, 900);
+    }
+
+    #[test]
+    async fn validate_rejects_session_queue_depth_zero() {
+        let mut config = Config::default();
+        config.gateway.session_queue_depth = 0;
+
+        let err = config
+            .validate()
+            .expect_err("a zero queue depth would reject every queued turn");
+
+        assert!(
+            err.to_string().contains("gateway.session_queue_depth"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_session_queue_depth_above_upper_bound() {
+        let mut config = Config::default();
+        config.gateway.session_queue_depth = GATEWAY_SESSION_QUEUE_DEPTH_MAX + 1;
+
+        let err = config
+            .validate()
+            .expect_err("an oversized queue depth is unbounded per-session memory");
+
+        assert!(
+            err.to_string().contains("gateway.session_queue_depth"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_session_queue_timeouts_zero() {
+        let mut config = Config::default();
+        config.gateway.session_queue_timeout_secs = 0;
+
+        let err = config
+            .validate()
+            .expect_err("a zero base timeout would time every acquire out instantly");
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_timeout_secs"),
+            "error must name the offending path; got: {err}"
+        );
+
+        let mut config = Config::default();
+        config.gateway.session_queue_interactive_timeout_secs = 0;
+
+        let err = config.validate().expect_err(
+            "a zero interactive timeout would time every interactive wait out instantly",
+        );
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_interactive_timeout_secs"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_session_queue_timeouts_above_upper_bound() {
+        let mut config = Config::default();
+        config.gateway.session_queue_timeout_secs = GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX + 1;
+
+        let err = config
+            .validate()
+            .expect_err("an hour-plus silent wait is the repro's shape, not a policy");
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_timeout_secs"),
+            "error must name the offending path; got: {err}"
+        );
+
+        let mut config = Config::default();
+        config.gateway.session_queue_interactive_timeout_secs =
+            GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX + 1;
+
+        let err = config
+            .validate()
+            .expect_err("an hour-plus silent wait is the repro's shape, not a policy");
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_interactive_timeout_secs"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_session_queue_idle_ttl_out_of_range() {
+        let mut config = Config::default();
+        config.gateway.session_queue_idle_ttl_secs = 0;
+
+        let err = config
+            .validate()
+            .expect_err("a zero idle TTL would evict slots the moment they go idle");
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_idle_ttl_secs"),
+            "error must name the offending path; got: {err}"
+        );
+
+        let mut config = Config::default();
+        config.gateway.session_queue_idle_ttl_secs = GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX + 1;
+
+        let err = config
+            .validate()
+            .expect_err("an oversized idle TTL outlives any useful slot");
+
+        assert!(
+            err.to_string()
+                .contains("gateway.session_queue_idle_ttl_secs"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_accepts_session_queue_upper_bounds() {
+        let mut config = Config::default();
+        config.gateway.session_queue_depth = GATEWAY_SESSION_QUEUE_DEPTH_MAX;
+        config.gateway.session_queue_timeout_secs = GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX;
+        config.gateway.session_queue_interactive_timeout_secs =
+            GATEWAY_SESSION_QUEUE_TIMEOUT_SECS_MAX;
+        config.gateway.session_queue_idle_ttl_secs = GATEWAY_SESSION_QUEUE_IDLE_TTL_SECS_MAX;
+
+        config
+            .validate()
+            .expect("session queue upper bounds must validate");
+    }
+
     // ── Pairing-code policy ──────────────────────────
 
     /// The shipped default is the strong policy, not the six-digit code.
@@ -39276,6 +39592,11 @@ allowed_numbers = ["+1", "+2"]
             session_ttl_hours: 0,
             websocket_ping_interval_secs: 30,
             steering_queue_depth: default_gateway_steering_queue_depth(),
+            session_queue_depth: default_gateway_session_queue_depth(),
+            session_queue_timeout_secs: default_gateway_session_queue_timeout_secs(),
+            session_queue_interactive_timeout_secs:
+                default_gateway_session_queue_interactive_timeout_secs(),
+            session_queue_idle_ttl_secs: default_gateway_session_queue_idle_ttl_secs(),
             pairing_code: PairingCodePolicy::default(),
             pairing_dashboard: PairingDashboardConfig::default(),
             dashboard_sign_in: DashboardSignInConfig::default(),

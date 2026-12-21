@@ -803,6 +803,26 @@ export function AgentProvider({
         break;
       }
 
+      case 'queued': {
+        // The turn was accepted but queues behind a running one on the same
+        // session (spec #2984 S1). One ephemeral notice per queued frame —
+        // the silence this replaces was the reported regression. The turn's
+        // own frames (or the queue error) follow.
+        localMessageMutationVersionRef.current += 1;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: generateUUID(),
+            role: 'agent',
+            content: t('agent.turn_queued'),
+            timestamp: new Date(),
+            ephemeral: true,
+            notice: true,
+          },
+        ]);
+        break;
+      }
+
       case 'error':
         // The limit line says it, and its Retry sends the waiting message; a
         // chat bubble would say it twice.
