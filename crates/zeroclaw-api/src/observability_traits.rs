@@ -286,6 +286,15 @@ pub enum ObserverEvent {
         /// At least one read served the stale-while-revalidate snapshot while
         /// a refresh ran in the background.
         discovery_stale_served: bool,
+        /// The snapshot engine's revision at build time (0 in fallback mode).
+        snapshot_revision: u64,
+        /// The block came from the render memo (zero filesystem work).
+        render_memo_hit: bool,
+        /// The render memo's production (hits, misses) counters.
+        render_memo_hits: u64,
+        render_memo_misses: u64,
+        /// The snapshot engine's mode: "watching", "fallback", or "disabled".
+        snapshot_mode: String,
     },
     /// One discovery read for a workspace floor in the rules hook completed.
     ///
@@ -325,6 +334,10 @@ pub enum ObserverEvent {
         /// Directory entries the producing walk read before it stopped
         /// (0 when the read was a cache hit or its walk finished whole).
         visited_entries: u64,
+        /// The snapshot engine's revision at read time (0 in fallback mode).
+        snapshot_revision: u64,
+        /// The snapshot engine's mode: "watching", "fallback", or "disabled".
+        snapshot_mode: String,
     },
     /// The agent produced a final answer for the current user message.
     TurnComplete,

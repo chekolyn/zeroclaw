@@ -47,6 +47,11 @@ DEFAULT_SCAN_ROOTS = [
     "crates/zeroclaw-runtime/src/tools",
     "crates/zeroclaw-memory/src",
     "crates/zeroclaw-gateway/src",
+    # The watched-snapshot module (the V46 hotpath lane): its worker
+    # thread drives the consumers' rebuilds — a lock guard alive across
+    # the consumers' filesystem work here would be the same stall class
+    # one layer down.
+    "crates/zeroclaw-infra/src/fsnapshot.rs",
 ]
 
 # Zero-argument lock-acquisition calls whose guard binding is tracked. A

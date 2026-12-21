@@ -14316,6 +14316,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "notify",
  "parking_lot",
  "portable-atomic",
  "rusqlite",
@@ -14388,6 +14389,8 @@ dependencies = [
  "chrono",
  "filetime",
  "libc",
+ "opentelemetry 0.33.0",
+ "opentelemetry_sdk 0.33.0",
  "parking_lot",
  "postgres",
  "regex",

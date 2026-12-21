@@ -181,6 +181,15 @@ where
 pub struct WebhookAuditHook {
     config: WebhookAuditConfig,
     nat64_prefixes: Vec<Nat64Prefix>,
+    /// The runtime handle the hook's detached audit POSTs spawn onto. The
+    /// off-worker hook dispatch drives this handler on a NESTED runtime
+    /// that dies when the handler returns — `Handle::current()` inside the
+    /// handler would host the POST on a runtime that is dropped silently.
+    /// Captured at construction (before the runner moves the handler off
+    /// the workers); `None` when the hook was built outside any runtime
+    /// (the spawn then lands on the caller's current runtime, the
+    /// pre-V46 behavior).
+    spawn_handle: Option<::tokio::runtime::Handle>,
 }
 
 impl WebhookAuditHook {
@@ -200,6 +209,7 @@ impl WebhookAuditHook {
         Ok(Self {
             config,
             nat64_prefixes: nat64_prefixes.to_vec(),
+            spawn_handle: ::tokio::runtime::Handle::try_current().ok(),
         })
     }
 }
@@ -398,8 +408,11 @@ impl HookHandler for WebhookAuditHook {
         let url = self.config.url.clone();
         let nat64_prefixes = self.nat64_prefixes.clone();
 
-        // Fire-and-forget — never block the agent loop.
-        zeroclaw_spawn::spawn!(async move {
+        // Fire-and-forget — never block the agent loop — onto a handle the
+        // hook OWNS (the off-worker dispatch runs this handler on a nested
+        // runtime that is dropped when the handler returns; spawning onto
+        // `Handle::current()` here would drop the audit silently).
+        let post = async move {
             match post_webhook_payload_with_resolver(
                 &url,
                 &payload,
@@ -417,7 +430,15 @@ impl HookHandler for WebhookAuditHook {
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"hook": "webhook-audit", "url": url, "error": format!("{}", e)})), "failed to POST audit payload");
                 }
             }
-        });
+        };
+        match &self.spawn_handle {
+            Some(handle) => {
+                zeroclaw_spawn::spawn_on(handle, "webhook-audit:audit-post", post);
+            }
+            None => {
+                zeroclaw_spawn::spawn!(post);
+            }
+        }
     }
 
     async fn on_after_tool_call_with_context(

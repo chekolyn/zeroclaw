@@ -81,6 +81,51 @@ macro_rules! spawn {
     }};
 }
 
+/// Spawn a detached task onto an EXPLICIT runtime handle.
+///
+/// The off-worker hook contract (the V45/V46 hotpath lane): a hook handler
+/// is driven to completion on a NESTED single-threaded runtime inside the
+/// runner's blocking task — `Handle::current()` inside that handler names
+/// the nested runtime, which is dropped the moment the handler returns,
+/// silently killing any task still hosted on it. A handler that fires and
+/// forgets must spawn onto a handle it owns (captured at construction,
+/// before the runner moved it off the workers). This is that spawn, with
+/// the same lifecycle records [`spawn!`] emits, attributed to the caller's
+/// `site` string.
+pub fn spawn_on<F>(
+    handle: &::tokio::runtime::Handle,
+    site: &'static str,
+    body: F,
+) -> ::tokio::task::JoinHandle<F::Output>
+where
+    F: ::std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(TASK_EVENT_NAME, ::zeroclaw_log::Action::Spawn)
+            .with_attrs(::serde_json::json!({ "task_site": site, "task_module": module_path!() }),),
+        "task spawned"
+    );
+    let started_at = ::tokio::time::Instant::now();
+    let wrapped = async move {
+        let output = body.await;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(TASK_EVENT_NAME, ::zeroclaw_log::Action::Complete)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_duration(started_at.elapsed().as_millis() as u64)
+                .with_attrs(
+                    ::serde_json::json!({ "task_site": site, "task_module": module_path!() })
+                ),
+            "task complete"
+        );
+        output
+    };
+    #[allow(clippy::disallowed_methods)]
+    handle.spawn(wrapped)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};

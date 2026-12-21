@@ -87,6 +87,14 @@ enum PromptHookCall {
 }
 
 /// The outcome of one prompt-build handler executed off the async
+/// The outcome of one bounded hook execution (every family).
+enum HookExecution<T> {
+    Completed(T),
+    Panicked,
+    TimedOut(Duration),
+    ExecutionLost(String),
+}
+
 /// workers.
 enum PromptHookOutcome {
     /// The handler completed; its result (Continue or Cancel) applies.
@@ -201,6 +209,177 @@ impl HookRunner {
     }
 
     // ---------------------------------------------------------------
+    // Bounded off-worker dispatch (the V46 extension of the V45
+    // prompt-build cure to EVERY hook family)
+    // ---------------------------------------------------------------
+
+    /// Run ONE hook handler so that its blocking work can neither sit on
+    /// (nor park) a tokio worker nor outlive its budget: the handler future
+    /// is driven to completion on the blocking pool under its own
+    /// single-threaded runtime, wrapped in `tokio::time::timeout(budget)`.
+    /// This is the V45 prompt-build dispatch shape generalized: the same
+    /// fail-open budget, panic parity, and off-worker isolation for every
+    /// family (the v45 review's A1 residue — "prompt-build only" — closed).
+    ///
+    /// Handlers that `tokio::spawn` detached work from inside a hook must
+    /// hold their own runtime handle: `Handle::current()` inside the hook
+    /// is the NESTED runtime, and it is dropped when the hook returns —
+    /// dropping any task it still hosts, silently. A handler that fires
+    /// and forgets must spawn onto a handle it owns.
+    async fn run_hook_bounded<T, F>(handler: Arc<dyn HookHandler>, invoke: F) -> HookExecution<T>
+    where
+        F: FnOnce(
+                Arc<dyn HookHandler>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let hook_name = handler.name().to_string();
+        let budget = prompt_hook_budget_for(&hook_name);
+        let started = Instant::now();
+        let joined = tokio::time::timeout(
+            budget,
+            tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(runtime) = runtime else {
+                    return HookExecution::ExecutionLost(
+                        "the hook execution runtime could not be built".to_string(),
+                    );
+                };
+                let future = invoke(handler);
+                match runtime.block_on(AssertUnwindSafe(future).catch_unwind()) {
+                    Ok(result) => HookExecution::Completed(result),
+                    Err(_) => HookExecution::Panicked,
+                }
+            }),
+        )
+        .await;
+        match joined {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => HookExecution::ExecutionLost(
+                "the hook execution was lost before it completed".to_string(),
+            ),
+            Err(_elapsed) => HookExecution::TimedOut(started.elapsed()),
+        }
+    }
+
+    /// Apply one bounded VOID hook outcome: a panic or an execution loss is
+    /// the pre-existing ERROR row (the remaining handlers still run); a
+    /// budget timeout is the fail-open WARN row — the handler's effect is
+    /// skipped and dispatch continues, the same posture the prompt-build
+    /// budget set (rule 11: per-turn phases carry a budget and fail open).
+    fn adopt_void_hook_outcome(phase: &'static str, hook_name: &str, outcome: HookExecution<()>) {
+        match outcome {
+            HookExecution::Completed(()) => {}
+            HookExecution::Panicked => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"hook": hook_name, "phase": phase})),
+                    "hook panicked; continuing with remaining handlers"
+                );
+            }
+            HookExecution::TimedOut(elapsed) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "hook": hook_name,
+                            "phase": phase,
+                            "budget_ms": prompt_hook_budget_for(hook_name).as_millis() as u64,
+                            "elapsed_ms": elapsed.as_millis() as u64,
+                        })),
+                    "hook exceeded its budget; continuing fail-open with the handler's effect skipped"
+                );
+            }
+            HookExecution::ExecutionLost(cause) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"hook": hook_name, "phase": phase, "cause": cause})
+                        ),
+                    "hook could not be executed; continuing with remaining handlers"
+                );
+            }
+        }
+    }
+
+    /// Apply one bounded MODIFYING hook outcome to a candidate value: adopt
+    /// the hook's continuation, propagate its cancel, or fail open on a
+    /// timeout / panic / execution loss with the pre-hook value. `identity`
+    /// renders the log attrs.
+    fn adopt_modifying_hook_outcome<T>(
+        phase: &'static str,
+        hook_name: &str,
+        outcome: HookExecution<HookResult<T>>,
+        adopted: &mut Option<T>,
+    ) -> Option<HookResult<T>> {
+        match outcome {
+            HookExecution::Completed(HookResult::Continue(value)) => {
+                *adopted = Some(value);
+                None
+            }
+            HookExecution::Completed(HookResult::Cancel(reason)) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({
+                            "hook": hook_name,
+                            "phase": phase,
+                            "reason": reason.to_string(),
+                        })),
+                    "cancelled by hook"
+                );
+                Some(HookResult::Cancel(reason))
+            }
+            HookExecution::TimedOut(elapsed) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "hook": hook_name,
+                            "phase": phase,
+                            "budget_ms": prompt_hook_budget_for(hook_name).as_millis() as u64,
+                            "elapsed_ms": elapsed.as_millis() as u64,
+                        })),
+                    "hook exceeded its budget; continuing fail-open with the pre-hook value"
+                );
+                None
+            }
+            HookExecution::Panicked => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"hook": hook_name, "phase": phase})),
+                    "hook panicked; continuing with previous values"
+                );
+                None
+            }
+            HookExecution::ExecutionLost(cause) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            ::serde_json::json!({"hook": hook_name, "phase": phase, "cause": cause})
+                        ),
+                    "hook could not be executed; continuing with previous values"
+                );
+                None
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
     // Prompt-build dispatch (bounded, off the async workers)
     // ---------------------------------------------------------------
 
@@ -224,44 +403,30 @@ impl HookRunner {
         handler: Arc<dyn HookHandler>,
         call: PromptHookCall,
     ) -> PromptHookOutcome {
-        let hook_name = handler.name().to_string();
-        let budget = prompt_hook_budget_for(&hook_name);
-        let started = Instant::now();
-        let joined = tokio::time::timeout(
-            budget,
-            tokio::task::spawn_blocking(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                let Ok(runtime) = runtime else {
-                    return PromptHookOutcome::ExecutionLost(
-                        "the hook execution runtime could not be built",
-                    );
-                };
-                let executed = match call {
-                    PromptHookCall::Plain { prompt } => runtime.block_on(
-                        AssertUnwindSafe(handler.before_prompt_build(prompt)).catch_unwind(),
-                    ),
-                    PromptHookCall::WithContext { context, prompt } => runtime.block_on(
-                        AssertUnwindSafe(
-                            handler.before_prompt_build_with_context(&context, prompt),
-                        )
-                        .catch_unwind(),
-                    ),
-                };
-                match executed {
-                    Ok(result) => PromptHookOutcome::Completed(result),
-                    Err(_) => PromptHookOutcome::Panicked,
-                }
-            }),
-        )
-        .await;
-        match joined {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => {
-                PromptHookOutcome::ExecutionLost("the hook execution was lost before it completed")
+        let execution = Self::run_hook_bounded(handler, move |h| match call {
+            PromptHookCall::Plain { prompt } => {
+                Box::pin(async move { h.before_prompt_build(prompt).await })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = HookResult<String>> + Send>,
+                    >
             }
-            Err(_elapsed) => PromptHookOutcome::TimedOut(started.elapsed()),
+            PromptHookCall::WithContext { context, prompt } => {
+                Box::pin(async move { h.before_prompt_build_with_context(&context, prompt).await })
+            }
+        })
+        .await;
+        match execution {
+            HookExecution::Completed(result) => PromptHookOutcome::Completed(result),
+            HookExecution::Panicked => PromptHookOutcome::Panicked,
+            HookExecution::TimedOut(elapsed) => PromptHookOutcome::TimedOut(elapsed),
+            HookExecution::ExecutionLost(cause) => {
+                PromptHookOutcome::ExecutionLost(match cause.as_str() {
+                    "the hook execution runtime could not be built" => {
+                        "the hook execution runtime could not be built"
+                    }
+                    _ => "the hook execution was lost before it completed",
+                })
+            }
         }
     }
 
@@ -397,20 +562,24 @@ impl HookRunner {
         result: &ToolResult,
         duration: Duration,
     ) {
-        let futs = self.handlers.iter().map(|h| async move {
-            let hook_name = h.name();
-            if AssertUnwindSafe(h.on_after_tool_call_with_context(context, tool, result, duration))
-                .catch_unwind()
-                .await
-                .is_err()
-            {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"hook": hook_name})),
-                    "after_tool_call hook panicked; continuing with remaining handlers"
-                );
+        let context = context.clone();
+        let tool = tool.to_string();
+        let result = Arc::new(result.clone());
+        let futs = self.handlers.iter().map(|h| {
+            let handler = Arc::clone(h);
+            let hook_name = h.name().to_string();
+            let context = context.clone();
+            let tool = tool.clone();
+            let result = Arc::clone(&result);
+            async move {
+                let outcome = Self::run_hook_bounded(handler, move |h| {
+                    Box::pin(async move {
+                        h.on_after_tool_call_with_context(&context, &tool, &result, duration)
+                            .await
+                    })
+                })
+                .await;
+                Self::adopt_void_hook_outcome("on_after_tool_call", &hook_name, outcome);
             }
         });
         join_all(futs).await;
@@ -424,20 +593,19 @@ impl HookRunner {
     /// and the remaining handlers still run, so every handler that retained
     /// per-invocation state gets the chance to release it.
     pub async fn fire_tool_call_abandoned(&self, context: &ToolCallHookContext, tool: &str) {
-        let futs = self.handlers.iter().map(|h| async move {
-            let hook_name = h.name();
-            if AssertUnwindSafe(h.on_tool_call_abandoned(context, tool))
-                .catch_unwind()
-                .await
-                .is_err()
-            {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"hook": hook_name})),
-                    "tool_call_abandoned hook panicked; continuing with remaining handlers"
-                );
+        let context = context.clone();
+        let tool = tool.to_string();
+        let futs = self.handlers.iter().map(|h| {
+            let handler = Arc::clone(h);
+            let hook_name = h.name().to_string();
+            let context = context.clone();
+            let tool = tool.clone();
+            async move {
+                let outcome = Self::run_hook_bounded(handler, |h| {
+                    Box::pin(async move { h.on_tool_call_abandoned(&context, &tool).await })
+                })
+                .await;
+                Self::adopt_void_hook_outcome("on_tool_call_abandoned", &hook_name, outcome);
             }
         });
         join_all(futs).await;
@@ -454,42 +622,66 @@ impl HookRunner {
         result: &ToolResult,
         duration: Duration,
     ) {
-        let futs = self.handlers.iter().map(|h| async move {
-            let hook_name = h.name();
-            if AssertUnwindSafe(
-                h.on_after_tool_call_with_context_and_args(context, tool, args, result, duration),
-            )
-            .catch_unwind()
-            .await
-            .is_err()
-            {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"hook": hook_name})),
-                    "after_tool_call hook panicked; continuing with remaining handlers"
-                );
+        let context = context.clone();
+        let tool = tool.to_string();
+        let args = Arc::new(args.clone());
+        let result = Arc::new(result.clone());
+        let futs = self.handlers.iter().map(|h| {
+            let handler = Arc::clone(h);
+            let hook_name = h.name().to_string();
+            let context = context.clone();
+            let tool = tool.clone();
+            let args = Arc::clone(&args);
+            let result = Arc::clone(&result);
+            async move {
+                let outcome = Self::run_hook_bounded(handler, move |h| {
+                    Box::pin(async move {
+                        h.on_after_tool_call_with_context_and_args(
+                            &context, &tool, &args, &result, duration,
+                        )
+                        .await
+                    })
+                })
+                .await;
+                Self::adopt_void_hook_outcome("on_after_tool_call", &hook_name, outcome);
             }
         });
         join_all(futs).await;
     }
 
     pub async fn fire_message_sent(&self, channel: &str, recipient: &str, content: &str) {
-        let futs: Vec<_> = self
-            .handlers
-            .iter()
-            .map(|h| h.on_message_sent(channel, recipient, content))
-            .collect();
+        let channel = channel.to_string();
+        let recipient = recipient.to_string();
+        let content = content.to_string();
+        let futs = self.handlers.iter().map(|h| {
+            let handler = Arc::clone(h);
+            let hook_name = h.name().to_string();
+            let channel = channel.clone();
+            let recipient = recipient.clone();
+            let content = content.clone();
+            async move {
+                let outcome = Self::run_hook_bounded(handler, |h| {
+                    Box::pin(async move { h.on_message_sent(&channel, &recipient, &content).await })
+                })
+                .await;
+                Self::adopt_void_hook_outcome("on_message_sent", &hook_name, outcome);
+            }
+        });
         join_all(futs).await;
     }
 
     pub async fn fire_heartbeat_tick(&self) {
-        let futs: Vec<_> = self
-            .handlers
-            .iter()
-            .map(|h| h.on_heartbeat_tick())
-            .collect();
+        let futs = self.handlers.iter().map(|h| {
+            let handler = Arc::clone(h);
+            let hook_name = h.name().to_string();
+            async move {
+                let outcome = Self::run_hook_bounded(handler, |h| {
+                    Box::pin(async move { h.on_heartbeat_tick().await })
+                })
+                .await;
+                Self::adopt_void_hook_outcome("on_heartbeat_tick", &hook_name, outcome);
+            }
+        });
         join_all(futs).await;
     }
 
@@ -503,28 +695,28 @@ impl HookRunner {
         mut model: String,
     ) -> HookResult<(String, String)> {
         for h in &self.handlers {
-            let hook_name = h.name();
-            match AssertUnwindSafe(h.before_model_resolve(model_provider.clone(), model.clone()))
-                .catch_unwind()
-                .await
-            {
-                Ok(HookResult::Continue((p, m))) => {
-                    model_provider = p;
-                    model = m;
-                }
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "before_model_resolve cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "before_model_resolve hook panicked; continuing with previous values"
-                    );
-                }
+            let hook_name = h.name().to_string();
+            let provider_candidate = model_provider.clone();
+            let model_candidate = model.clone();
+            let outcome = Self::run_hook_bounded(Arc::clone(h), move |h| {
+                Box::pin(async move {
+                    h.before_model_resolve(provider_candidate, model_candidate)
+                        .await
+                })
+            })
+            .await;
+            let mut adopted: Option<(String, String)> = None;
+            if let Some(cancel) = Self::adopt_modifying_hook_outcome(
+                "before_model_resolve",
+                &hook_name,
+                outcome,
+                &mut adopted,
+            ) {
+                return cancel;
+            }
+            if let Some((p, m)) = adopted {
+                model_provider = p;
+                model = m;
             }
         }
         HookResult::Continue((model_provider, model))
@@ -581,28 +773,60 @@ impl HookRunner {
         model: &mut String,
     ) -> HookResult<()> {
         for h in &self.handlers {
-            let hook_name = h.name();
-            let mut candidate_messages = messages.clone();
-            let mut candidate_model = model.clone();
-            match AssertUnwindSafe(h.before_llm_call(&mut candidate_messages, &mut candidate_model))
-                .catch_unwind()
-                .await
-            {
-                Ok(HookResult::Continue(())) => {
-                    *messages = candidate_messages;
-                    *model = candidate_model;
+            let hook_name = h.name().to_string();
+            let candidate_messages = messages.clone();
+            let candidate_model = model.clone();
+            // The hook mutates its own candidates; the outcome carries them
+            // back so a Continue adopts them (the pre-hook values stand on
+            // a timeout, a panic, or an execution loss).
+            let outcome = Self::run_hook_bounded(Arc::clone(h), move |h| {
+                Box::pin(async move {
+                    let mut msgs = candidate_messages;
+                    let mut mdl = candidate_model;
+                    let result = h.before_llm_call(&mut msgs, &mut mdl).await;
+                    (result, msgs, mdl)
+                })
+            })
+            .await;
+            match outcome {
+                HookExecution::Completed((HookResult::Continue(()), msgs, mdl)) => {
+                    *messages = msgs;
+                    *model = mdl;
                 }
-                Ok(HookResult::Cancel(reason)) => {
+                HookExecution::Completed((HookResult::Cancel(reason), _, _)) => {
                     ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "before_llm_call cancelled by hook");
                     return HookResult::Cancel(reason);
                 }
-                Err(_) => {
+                HookExecution::TimedOut(elapsed) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "hook": hook_name,
+                                "phase": "before_llm_call",
+                                "budget_ms": prompt_hook_budget_for(&hook_name).as_millis() as u64,
+                                "elapsed_ms": elapsed.as_millis() as u64,
+                            })),
+                        "before_llm_call hook exceeded its budget; continuing fail-open with the pre-hook values"
+                    );
+                }
+                HookExecution::Panicked => {
                     ::zeroclaw_log::record!(
                         ERROR,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({"hook": hook_name})),
                         "before_llm_call hook panicked; continuing with previous values"
+                    );
+                }
+                HookExecution::ExecutionLost(cause) => {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"hook": hook_name, "cause": cause})),
+                        "before_llm_call hook could not be executed; continuing with previous values"
                     );
                 }
             }
@@ -627,32 +851,29 @@ impl HookRunner {
         mut args: Value,
     ) -> HookResult<(String, Value)> {
         for h in &self.handlers {
-            let hook_name = h.name();
-            match AssertUnwindSafe(h.before_tool_call_with_context(
-                context,
-                name.clone(),
-                args.clone(),
-            ))
-            .catch_unwind()
-            .await
-            {
-                Ok(HookResult::Continue((n, a))) => {
-                    name = n;
-                    args = a;
-                }
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "before_tool_call cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "before_tool_call hook panicked; continuing with previous values"
-                    );
-                }
+            let hook_name = h.name().to_string();
+            let context = context.clone();
+            let name_candidate = name.clone();
+            let args_candidate = args.clone();
+            let outcome = Self::run_hook_bounded(Arc::clone(h), move |h| {
+                Box::pin(async move {
+                    h.before_tool_call_with_context(&context, name_candidate, args_candidate)
+                        .await
+                })
+            })
+            .await;
+            let mut adopted: Option<(String, Value)> = None;
+            if let Some(cancel) = Self::adopt_modifying_hook_outcome(
+                "before_tool_call",
+                &hook_name,
+                outcome,
+                &mut adopted,
+            ) {
+                return cancel;
+            }
+            if let Some((n, a)) = adopted {
+                name = n;
+                args = a;
             }
         }
         HookResult::Continue((name, args))
@@ -663,25 +884,23 @@ impl HookRunner {
         mut message: ChannelMessage,
     ) -> HookResult<ChannelMessage> {
         for h in &self.handlers {
-            let hook_name = h.name();
-            match AssertUnwindSafe(h.on_message_received(message.clone()))
-                .catch_unwind()
-                .await
-            {
-                Ok(HookResult::Continue(m)) => message = m,
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "on_message_received cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "on_message_received hook panicked; continuing with previous message"
-                    );
-                }
+            let hook_name = h.name().to_string();
+            let candidate = message.clone();
+            let outcome = Self::run_hook_bounded(Arc::clone(h), move |h| {
+                Box::pin(async move { h.on_message_received(candidate).await })
+            })
+            .await;
+            let mut adopted: Option<ChannelMessage> = None;
+            if let Some(cancel) = Self::adopt_modifying_hook_outcome(
+                "on_message_received",
+                &hook_name,
+                outcome,
+                &mut adopted,
+            ) {
+                return cancel;
+            }
+            if let Some(m) = adopted {
+                message = m;
             }
         }
         HookResult::Continue(message)
@@ -694,33 +913,30 @@ impl HookRunner {
         mut content: String,
     ) -> HookResult<(String, String, String)> {
         for h in &self.handlers {
-            let hook_name = h.name();
-            match AssertUnwindSafe(h.on_message_sending(
-                channel.clone(),
-                recipient.clone(),
-                content.clone(),
-            ))
-            .catch_unwind()
-            .await
-            {
-                Ok(HookResult::Continue((c, r, ct))) => {
-                    channel = c;
-                    recipient = r;
-                    content = ct;
-                }
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "on_message_sending cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "on_message_sending hook panicked; continuing with previous message"
-                    );
-                }
+            let hook_name = h.name().to_string();
+            let channel_candidate = channel.clone();
+            let recipient_candidate = recipient.clone();
+            let content_candidate = content.clone();
+            let outcome = Self::run_hook_bounded(Arc::clone(h), move |h| {
+                Box::pin(async move {
+                    h.on_message_sending(channel_candidate, recipient_candidate, content_candidate)
+                        .await
+                })
+            })
+            .await;
+            let mut adopted: Option<(String, String, String)> = None;
+            if let Some(cancel) = Self::adopt_modifying_hook_outcome(
+                "on_message_sending",
+                &hook_name,
+                outcome,
+                &mut adopted,
+            ) {
+                return cancel;
+            }
+            if let Some((c, r, ct)) = adopted {
+                channel = c;
+                recipient = r;
+                content = ct;
             }
         }
         HookResult::Continue((channel, recipient, content))
@@ -1428,9 +1644,15 @@ mod tests {
         let context = tool_call_hook_context("turn-a", 2, 1);
         runner.fire_tool_call_abandoned(&context, "shell").await;
 
-        let events = events.lock().unwrap();
+        let mut events = events.lock().unwrap().clone();
+        // The void families are CONCURRENT fire-and-forget dispatch (the
+        // off-worker bounded shape keeps them concurrent); the arrival order
+        // across handlers' blocking threads is not a contract — the
+        // contract is that every handler observes the abandonment with the
+        // shared context.
+        events.sort();
         assert_eq!(
-            *events,
+            events,
             vec![
                 "first:shell:turn-a:2:1".to_string(),
                 "second:shell:turn-a:2:1".to_string(),

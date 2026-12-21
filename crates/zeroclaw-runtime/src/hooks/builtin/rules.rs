@@ -17,7 +17,7 @@
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::hooks::traits::{HookHandler, HookResult};
@@ -69,10 +69,7 @@ impl Rule {
             fm
         } else {
             // Fall back to the file stem when frontmatter omits `name`.
-            self.path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
+            self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
         }
     }
 }
@@ -204,9 +201,9 @@ fn partition_attach_rules<'a>(
         let matches_in_play = if rule.frontmatter.apply_to.is_empty() {
             false
         } else {
-            in_play.iter().any(|path| {
-                apply_to_matches(&rule.frontmatter.apply_to.join(", "), path)
-            })
+            in_play
+                .iter()
+                .any(|path| apply_to_matches(&rule.frontmatter.apply_to.join(", "), path))
         };
         if matches_in_play {
             in_play_matched.push(rule);
@@ -232,8 +229,7 @@ pub(crate) fn apply_to_matches(apply_to: &str, path: &str) -> bool {
             Some(rest) => (true, rest.trim()),
             None => (false, pattern),
         };
-        let hits = pattern_always_matches(pattern)
-            || glob_matches_pattern(pattern, path);
+        let hits = pattern_always_matches(pattern) || glob_matches_pattern(pattern, path);
         if negate {
             if hits {
                 matched = false;
@@ -243,22 +239,19 @@ pub(crate) fn apply_to_matches(apply_to: &str, path: &str) -> bool {
             matched |= hits;
         }
     }
-    if !saw_positive {
-        false
-    } else {
-        matched
-    }
+    if !saw_positive { false } else { matched }
 }
 
 /// Glob-match a single (non-negated) pattern against a path, applying the
 /// `**/` bare-pattern prefix and case-insensitivity.
 fn glob_matches_pattern(pattern: &str, path: &str) -> bool {
     // Bare relative patterns are prefixed `**/` (VS Code semantics).
-    let candidate = if pattern.starts_with('/') || pattern.contains("**/") || pattern.starts_with("**") {
-        pattern.to_string()
-    } else {
-        format!("**/{pattern}")
-    };
+    let candidate =
+        if pattern.starts_with('/') || pattern.contains("**/") || pattern.starts_with("**") {
+            pattern.to_string()
+        } else {
+            format!("**/{pattern}")
+        };
     let haystack = path.replace('\\', "/");
     let haystack_lc = haystack.to_lowercase();
     let candidate_lc = candidate.to_lowercase();
@@ -277,7 +270,7 @@ fn glob_matches_pattern(pattern: &str, path: &str) -> bool {
 /// Frontmatter is delimited by a leading `---` line and a closing `---` line
 /// (the `...` terminator is also accepted). A file without a leading `---`
 /// has no frontmatter.
-fn split_frontmatter(raw: &str) -> Option<(String, String)> {
+pub(crate) fn split_frontmatter(raw: &str) -> Option<(String, String)> {
     let mut lines = raw.lines();
     let first = lines.next()?;
     if first.trim() != "---" {
@@ -293,7 +286,10 @@ fn split_frontmatter(raw: &str) -> Option<(String, String)> {
             } else {
                 String::new()
             };
-            return Some((fm_lines.join("\n"), body.trim_start_matches('\n').to_string()));
+            return Some((
+                fm_lines.join("\n"),
+                body.trim_start_matches('\n').to_string(),
+            ));
         }
         fm_lines.push(line);
         body_start += line.len() + 1;
@@ -305,7 +301,7 @@ fn split_frontmatter(raw: &str) -> Option<(String, String)> {
 ///
 /// Absent keys default; `applyTo` accepts either a scalar (comma-separated) or
 /// a YAML list; `agents` accepts a scalar or a list.
-fn parse_frontmatter(yaml: &str) -> Result<RuleFrontmatter, String> {
+pub(crate) fn parse_frontmatter(yaml: &str) -> Result<RuleFrontmatter, String> {
     #[derive(serde::Deserialize, Default)]
     #[serde(untagged)]
     enum ListOrScalar {
@@ -387,7 +383,10 @@ fn scan_rules_dir(dir: &Path) -> Vec<PathBuf> {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                if stem.eq_ignore_ascii_case("AGENTS") || stem.eq_ignore_ascii_case("CLAUDE") || stem.eq_ignore_ascii_case("copilot-instructions") {
+                if stem.eq_ignore_ascii_case("AGENTS")
+                    || stem.eq_ignore_ascii_case("CLAUDE")
+                    || stem.eq_ignore_ascii_case("copilot-instructions")
+                {
                     continue;
                 }
                 out.push(path);
@@ -518,7 +517,7 @@ fn load_gitignore(root: &Path) -> Option<GitIgnore> {
 /// dominate the ~957K-file workspace. Deliberately NOT a name blocklist for
 /// checkout dirs: `.worktrees/` and `skill-lab.gen/` are legitimately scanned
 /// — a worktree can be the working repo.
-fn is_pruned_dir(name: &str) -> bool {
+pub(crate) fn is_pruned_dir(name: &str) -> bool {
     // `.git`/`.cargo`/`.cache` are hidden infrastructure. The rest are
     // generated/dependency trees (package-manager and build outputs) that
     // never hold a repo root or `.agents/rules`: on the prod floor
@@ -588,7 +587,11 @@ fn scan_agents_md_with(dir: &Path, filter: &DiscoveryFilter) -> Vec<(PathBuf, bo
                 }
                 // Do not follow symlinked dirs (N6): `path.is_dir()` is true for
                 // a symlink-to-dir, so stat to detect + skip symlinks.
-                if path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                if path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 stack.push(path);
@@ -652,13 +655,13 @@ fn resolve_repo_root(working_dir: &Path) -> Option<PathBuf> {
 /// Deeper repos are still resolved per in-play path via [`resolve_repo_root`]
 /// (git rev-parse / ancestor `.agents/rules`) — that mechanism predates this
 /// constant.
-const SHALLOW_ROOT_SCAN_DEPTH: usize = 3;
+pub(crate) const SHALLOW_ROOT_SCAN_DEPTH: usize = 3;
 
 /// The discovery markers a walk records: a `.git` entry (file or dir), a
 /// `.agents/rules` dir, or an `AGENTS.md` file. These are the ONLY paths whose
 /// mtime invalidates the cached manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MarkerKind {
+pub(crate) enum MarkerKind {
     Git,
     AgentsRulesDir,
     AgentsMd,
@@ -832,7 +835,7 @@ impl DiscoveryStats {
 
 const DISCOVERY_CACHE_CAPACITY: usize = 64;
 
-fn mtime_secs(p: &Path) -> Option<u64> {
+pub(crate) fn mtime_secs(p: &Path) -> Option<u64> {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
@@ -873,15 +876,14 @@ const BODY_CACHE_CAPACITY: usize = 512;
 static RULE_BODY_CACHE: Mutex<Option<HashMap<PathBuf, CachedRule>>> = Mutex::new(None);
 
 /// The process-global per-file AGENTS.md body cache (same contract).
-static AGENTS_MD_BODY_CACHE: Mutex<Option<HashMap<PathBuf, CachedAgentsMd>>> =
-    Mutex::new(None);
+static AGENTS_MD_BODY_CACHE: Mutex<Option<HashMap<PathBuf, CachedAgentsMd>>> = Mutex::new(None);
 
 /// Stat a file for the body-cache stamp: mtime in NANOSECONDS since the epoch
 /// (nanos, not the seconds the discovery cache uses — same-second edits are
 /// exactly what this cache must distinguish) plus byte size. `None`
 /// (unreadable, or a pre-epoch mtime) is never cached — the loader falls
 /// through to the direct read path.
-fn body_cache_stamp(p: &Path) -> Option<(u128, u64)> {
+pub(crate) fn body_cache_stamp(p: &Path) -> Option<(u128, u64)> {
     let md = std::fs::metadata(p).ok()?;
     let nanos = md
         .modified()
@@ -951,8 +953,34 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn canon(p: &Path) -> PathBuf {
+pub(crate) fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Canonicalize a path that MAY NOT EXIST (an in-play path the session is
+/// about to create): canonicalize the deepest existing ancestor and keep
+/// the non-existing tail. A plain `canonicalize()` on a virtual path fails
+/// and leaves the RAW spelling — on macOS the raw `/var/...` then never
+/// prefix-matches a canonical dir, and the attach decision (a dir match)
+/// would depend on whether the session's file exists yet.
+pub(crate) fn canon_loose(p: &Path) -> PathBuf {
+    let mut anc: Option<&Path> = Some(p);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(current) = anc {
+        if let Ok(resolved) = current.canonicalize() {
+            let mut out = resolved;
+            for component in tail.iter().rev() {
+                out.push(component);
+            }
+            return out;
+        }
+        match current.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => break,
+        }
+        anc = current.parent();
+    }
+    p.to_path_buf()
 }
 
 /// The hard backstop on one discovery walk (the V45 hotpath guard): a walk
@@ -968,9 +996,9 @@ const WALK_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(5)
 /// The budget one walk is allowed to consume. `production` is the default;
 /// tests drive a smaller budget through [`walk_budget_test_override_set`].
 #[derive(Debug, Clone, Copy)]
-struct WalkBudget {
-    max_entries: usize,
-    max_duration: std::time::Duration,
+pub(crate) struct WalkBudget {
+    pub(crate) max_entries: usize,
+    pub(crate) max_duration: std::time::Duration,
 }
 
 impl WalkBudget {
@@ -1004,7 +1032,7 @@ fn walk_budget_test_override_clear() {
         .unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-fn walk_budget_in_effect(floor: &Path) -> WalkBudget {
+pub(crate) fn walk_budget_in_effect(floor: &Path) -> WalkBudget {
     #[cfg(not(test))]
     let _ = floor;
     #[cfg(test)]
@@ -1024,13 +1052,13 @@ fn walk_budget_in_effect(floor: &Path) -> WalkBudget {
 /// budget (TRUNCATED — the served manifest is partial) and how much it
 /// visited before stopping.
 #[derive(Debug, Clone, Default)]
-struct WalkOutcome {
-    roots: Vec<PathBuf>,
-    markers: Vec<(PathBuf, MarkerKind)>,
-    agents_md: Vec<PathBuf>,
-    truncated: bool,
-    visited_entries: u64,
-    visited_dirs: u64,
+pub(crate) struct WalkOutcome {
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) markers: Vec<(PathBuf, MarkerKind)>,
+    pub(crate) agents_md: Vec<PathBuf>,
+    pub(crate) truncated: bool,
+    pub(crate) visited_entries: u64,
+    pub(crate) visited_dirs: u64,
 }
 
 /// A single (bounded) walk of one floor: find every repo root (dir containing
@@ -1053,7 +1081,11 @@ fn walk_floor(
 /// [`walk_floor`] with an explicit budget: the walk counts every directory
 /// entry it reads and stops — truncating the result — once the entry or the
 /// elapsed budget is hit.
-fn walk_floor_bounded(floor: &Path, max_depth: usize, budget: WalkBudget) -> WalkOutcome {
+pub(crate) fn walk_floor_bounded(
+    floor: &Path,
+    max_depth: usize,
+    budget: WalkBudget,
+) -> WalkOutcome {
     let mut outcome = WalkOutcome::default();
     if !floor.is_dir() {
         return outcome;
@@ -1219,7 +1251,10 @@ fn walk_floor_bounded(floor: &Path, max_depth: usize, budget: WalkBudget) -> Wal
 /// far from any in-play path is not listed until the session touches
 /// something under it. The upward walk costs a handful of stats per in-play
 /// path — never a floor scan.
-fn collect_ancestral_markers(floor: &Path, seeds: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub(crate) fn collect_ancestral_markers(
+    floor: &Path,
+    seeds: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut agents_md: Vec<PathBuf> = Vec::new();
     let floor_canon = canon(floor);
@@ -1336,6 +1371,20 @@ impl DiscoveryAgg {
     fn all_cache_hits(&self) -> bool {
         self.reads > 0 && self.hits == self.reads
     }
+
+    /// The memo-hit shape: the build served a stored block, so every read
+    /// it WOULD have made was a hit — reported as one hit so the row's
+    /// `discovery_cache_hit` stays true on memo-hit turns.
+    fn all_hits() -> Self {
+        Self {
+            reads: 1,
+            hits: 1,
+            walks: 0,
+            stale_serves: 0,
+            walk_ms: 0,
+            wait_ms: 0,
+        }
+    }
 }
 
 /// The turn-scoped emission handle a discovery read reports through: the
@@ -1356,7 +1405,9 @@ impl DiscoveryEmit {
         })
     }
 
-    fn emit_read(&self, read: &DiscoveryRead, floor: &Path, background: bool) {
+    pub(crate) fn emit_read(&self, read: &DiscoveryRead, floor: &Path, background: bool) {
+        let st = super::rules_snapshot::snapshot_state();
+        let (snapshot_revision, snapshot_mode) = (st.revision(), st.mode().as_str().to_string());
         self.observer.record_event(&ObserverEvent::RulesDiscovery {
             floor: floor.display().to_string(),
             turn_id: if background {
@@ -1375,6 +1426,8 @@ impl DiscoveryEmit {
             stale_served: read.stale_served,
             walk_truncated: read.truncated,
             visited_entries: read.visited_entries,
+            snapshot_revision,
+            snapshot_mode,
         });
     }
 
@@ -1389,6 +1442,7 @@ impl DiscoveryEmit {
         truncated: bool,
         visited_entries: u64,
     ) {
+        let st = super::rules_snapshot::snapshot_state();
         self.observer.record_event(&ObserverEvent::RulesDiscovery {
             floor: floor.display().to_string(),
             turn_id: None,
@@ -1403,6 +1457,8 @@ impl DiscoveryEmit {
             stale_served: false,
             walk_truncated: truncated,
             visited_entries,
+            snapshot_revision: st.revision(),
+            snapshot_mode: st.mode().as_str().to_string(),
         });
     }
 }
@@ -1564,8 +1620,7 @@ fn decide_discovery_plan(
         })
     };
 
-    let Some((roots, agents_md, markers, walked_at, truncated, visited_entries)) = snapshot
-    else {
+    let Some((roots, agents_md, markers, walked_at, truncated, visited_entries)) = snapshot else {
         // Cold: no entry.
         let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
         let st = guard.get_or_insert_with(DiscoveryState::default);
@@ -1709,10 +1764,7 @@ fn spawn_walk_thread(
 /// never runs.
 fn slot_complete_and_unregister(key: &Path) {
     let mut guard = discovery_state().lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(slot) = guard
-        .as_mut()
-        .and_then(|st| st.inflight.remove(key))
-    {
+    if let Some(slot) = guard.as_mut().and_then(|st| st.inflight.remove(key)) {
         slot.complete();
     }
 }
@@ -1837,6 +1889,31 @@ pub fn warm_discovery(floor: &Path) {
         return;
     }
     let start = std::time::Instant::now();
+    // Snapshot mode: warm the maintained floor state (the cold build runs
+    // on its dedicated thread; this warm thread joins it).
+    {
+        let st = super::rules_snapshot::snapshot_state();
+        if st.mode() == zeroclaw_infra::fsnapshot::SnapshotMode::Watching {
+            let read = st.read_floor(floor, DISCOVERY_CACHE_TTL, None);
+            if read.is_some() {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Load)
+                        .with_attrs(::serde_json::json!({
+                            "hook": "rules",
+                            "event": "discovery-warm",
+                            "engine": "snapshot",
+                            "floor": floor.display().to_string(),
+                            "warm_millis": start.elapsed().as_millis(),
+                        })),
+                    "rules discovery cache warmed at startup"
+                );
+                return;
+            }
+            // The snapshot could not serve in time: fall through to the
+            // V45 warm (which also populates the V45 fallback state).
+        }
+    }
     let read = discover_floor_blocking(floor);
     if read.walked {
         ::zeroclaw_log::record!(
@@ -1854,6 +1931,18 @@ pub fn warm_discovery(floor: &Path) {
             "rules discovery cache warmed at startup"
         );
     }
+}
+
+/// Test-only: the V45 warm, WITHOUT the snapshot consult — the fallback
+/// engine's tests pin ITS warm path (the production `warm_discovery` tries
+/// the snapshot first when the process-global state is watching).
+#[cfg(test)]
+fn warm_discovery_engine(floor: &Path) {
+    if !floor.is_dir() {
+        return;
+    }
+    let read = discover_floor_blocking(floor);
+    let _ = read;
 }
 
 // ── Test-only walk seams (never compiled into production) ───────
@@ -1875,9 +1964,7 @@ static WALK_TEST_SLOWDOWN: Mutex<Option<(PathBuf, Duration)>> = Mutex::new(None)
 
 #[cfg(test)]
 fn walk_floor_test_slowdown_set(floor: &Path, d: Duration) {
-    *WALK_TEST_SLOWDOWN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner()) = Some((floor.to_path_buf(), d));
+    *WALK_TEST_SLOWDOWN.lock().unwrap_or_else(|p| p.into_inner()) = Some((floor.to_path_buf(), d));
 }
 
 /// Consume the seam: sleeps once when this walk is the one the test slowed.
@@ -1892,9 +1979,7 @@ fn apply_walk_test_slowdown(floor: &Path) {
         .map(|(_, d)| d);
     if let Some(d) = hit {
         std::thread::sleep(d);
-        *WALK_TEST_SLOWDOWN
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        *WALK_TEST_SLOWDOWN.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
 
@@ -1954,6 +2039,11 @@ struct SessionInPlay {
 struct Registry {
     sessions: HashMap<(String, String), SessionInPlay>,
     delivered_roots: HashMap<(String, String), HashSet<String>>,
+    /// Monotonic per-session epoch bumped every time a repo-root AGENTS.md
+    /// joins the delivered set: the render memo's key carries it, so a memo
+    /// hit can never serve a block built before this session's latest
+    /// once-per-session delivery.
+    delivered_epochs: HashMap<(String, String), u64>,
     order: Vec<(String, String)>,
 }
 
@@ -1968,6 +2058,7 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
     let reg = guard.get_or_insert_with(|| Registry {
         sessions: HashMap::new(),
         delivered_roots: HashMap::new(),
+        delivered_epochs: HashMap::new(),
         order: Vec::new(),
     });
     f(reg)
@@ -1976,10 +2067,7 @@ fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
 impl Registry {
     fn record_in_play(&mut self, alias: &str, session_id: &str, path: &str, cap: usize, now: u64) {
         let key = (alias.to_string(), session_id.to_string());
-        let entry = self
-            .sessions
-            .entry(key.clone())
-            .or_default();
+        let entry = self.sessions.entry(key.clone()).or_default();
         entry.last_seen_secs = now;
         if !entry.paths.iter().any(|p| p == path) {
             entry.paths.push(path.to_string());
@@ -1994,9 +2082,8 @@ impl Registry {
     fn in_play(&mut self, alias: &str, session_id: &str, now: u64) -> Vec<String> {
         let key = (alias.to_string(), session_id.to_string());
         // TTL eviction.
-        self.sessions.retain(|_, entry| {
-            now.saturating_sub(entry.last_seen_secs) <= SESSION_TTL_SECS
-        });
+        self.sessions
+            .retain(|_, entry| now.saturating_sub(entry.last_seen_secs) <= SESSION_TTL_SECS);
         self.order.retain(|k| self.sessions.contains_key(k));
         let found = match self.sessions.get_mut(&key) {
             Some(entry) => {
@@ -2028,11 +2115,22 @@ impl Registry {
     /// Record that a repo-root `AGENTS.md` path was delivered this session.
     fn record_delivered_root(&mut self, alias: &str, session_id: &str, path: &str) {
         let key = (alias.to_string(), session_id.to_string());
-        self.delivered_roots
-            .entry(key.clone())
-            .or_default()
-            .insert(path.to_string());
+        let set = self.delivered_roots.entry(key.clone()).or_default();
+        if set.insert(path.to_string()) {
+            // A NEW delivery: bump the epoch so memo keys built before it
+            // stop matching (the block they froze lacks this body).
+            let epoch = self.delivered_epochs.entry(key.clone()).or_default();
+            *epoch = epoch.saturating_add(1);
+        }
         self.touch(&key);
+    }
+
+    /// The session's delivery epoch (the render memo key's member).
+    fn delivered_epoch(&self, alias: &str, session_id: &str) -> u64 {
+        self.delivered_epochs
+            .get(&(alias.to_string(), session_id.to_string()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Whether a repo-root `AGENTS.md` path was already delivered this session.
@@ -2064,6 +2162,11 @@ fn record_root_agents_delivered(alias: &str, session_id: &str, path: &str) {
 
 fn root_agents_delivered(alias: &str, session_id: &str, path: &str) -> bool {
     with_registry(|reg| reg.root_delivered(alias, session_id, path))
+}
+
+/// The session's delivered-roots epoch (render-memo key member).
+fn delivered_roots_epoch(alias: &str, session_id: &str) -> u64 {
+    with_registry(|reg| reg.delivered_epoch(alias, session_id))
 }
 
 // ── Tool-arg path extraction (best-effort) ──────────────────────
@@ -2133,9 +2236,11 @@ fn extract_path_from_cmd(cmd: &str) -> Option<String> {
         let looks_like_path = t.starts_with('/')
             || t.starts_with("./")
             || t.starts_with("../")
-            || [".md", ".rs", ".toml", ".yml", ".yaml", ".json", ".py", ".ts", ".go", ".sh"]
-                .iter()
-                .any(|ext| t.contains(ext));
+            || [
+                ".md", ".rs", ".toml", ".yml", ".yaml", ".json", ".py", ".ts", ".go", ".sh",
+            ]
+            .iter()
+            .any(|ext| t.contains(ext));
         if looks_like_path {
             return Some(t.to_string());
         }
@@ -2169,6 +2274,12 @@ impl RulesHook {
     /// Discover rules across the active scopes and return them ordered
     /// scopes-first (global → workspace → repo), deduped by `name` later.
     fn discover(&self, ctx: &PromptBuildHookContext, agg: &mut DiscoveryAgg) -> Vec<Rule> {
+        // Snapshot mode: the event-maintained state serves every scope.
+        if self.config.snapshot_enabled
+            && let Some(rules) = self.discover_via_snapshot(ctx, agg)
+        {
+            return rules;
+        }
         let mut rules: Vec<Rule> = Vec::new();
 
         // Global scope (absolute path).
@@ -2182,14 +2293,15 @@ impl RulesHook {
                 }
             } else {
                 // Whole dir missing: degrade to no global scope (logged once).
-                log_once(&format!("rules-global-dir-missing:{}", self.config.global_dir), "rules hook: global rules dir missing; skipping global scope");
+                log_once(
+                    &format!("rules-global-dir-missing:{}", self.config.global_dir),
+                    "rules hook: global rules dir missing; skipping global scope",
+                );
             }
         }
 
         // Workspace scope (workspace-relative).
-        let ws_dir = ctx
-            .workspace()
-            .join(&self.config.workspace_dir);
+        let ws_dir = ctx.workspace().join(&self.config.workspace_dir);
         if ws_dir.is_dir() {
             for p in scan_rules_dir(&ws_dir) {
                 if let Some(rule) = self.load_rule(&p, "workspace".to_string(), &ws_dir) {
@@ -2224,6 +2336,12 @@ impl RulesHook {
         ctx: &PromptBuildHookContext,
         agg: &mut DiscoveryAgg,
     ) -> Vec<PathBuf> {
+        // Snapshot mode: the maintained roots + the in-memory root map.
+        if self.config.snapshot_enabled
+            && let Some(roots) = self.resolve_repo_roots_via_snapshot(ctx, agg)
+        {
+            return roots;
+        }
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut roots: Vec<PathBuf> = Vec::new();
 
@@ -2235,8 +2353,9 @@ impl RulesHook {
         // outcome, blocked time) rides the turn's observer when one is
         // attached, and aggregates into the build's DiscoveryAgg.
         let emit = DiscoveryEmit::from_ctx(ctx);
-        let ttl =
-            std::time::Duration::from_secs(self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS));
+        let ttl = std::time::Duration::from_secs(
+            self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS),
+        );
         let read = discover_floor_core(ws, ttl, false, emit.as_ref());
         agg.absorb(&read);
         for root in &read.roots {
@@ -2450,22 +2569,27 @@ impl RulesHook {
             }
         }
         let mut out: Vec<Rule> = by_name.into_values().collect();
-        out.sort_by(|a, b| {
-            a.scope
-                .cmp(&b.scope)
-                .then(a.name().cmp(b.name()))
-        });
+        out.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.name().cmp(b.name())));
         out
     }
 
     /// Render the manifest + core block, bounded by `manifest_budget`.
     fn render_manifest(&self, rules: &[Rule]) -> String {
         let mut instructions = String::from("<instructions>\n");
-        instructions.push_str("Here is a list of instruction files that contain rules for working with this repo.\n");
-        instructions.push_str("When an instruction file applies to your task (based on its description or applyTo\n");
-        instructions.push_str("pattern), follow it. If the content is not already included, read the file before\n");
-        instructions.push_str("proceeding. Only load instruction files relevant to the current task.\n");
-        instructions.push_str("When modifying or creating files, check for instructions whose applyTo matches.\n");
+        instructions.push_str(
+            "Here is a list of instruction files that contain rules for working with this repo.\n",
+        );
+        instructions.push_str(
+            "When an instruction file applies to your task (based on its description or applyTo\n",
+        );
+        instructions.push_str(
+            "pattern), follow it. If the content is not already included, read the file before\n",
+        );
+        instructions
+            .push_str("proceeding. Only load instruction files relevant to the current task.\n");
+        instructions.push_str(
+            "When modifying or creating files, check for instructions whose applyTo matches.\n",
+        );
 
         let mut core_lines: Vec<String> = Vec::new();
         for rule in rules {
@@ -2478,7 +2602,10 @@ impl RulesHook {
             // 6.8k assumed relative paths. The agent reads the rule by name
             // from its active scopes.
             instructions.push_str(&format!("<file>{name}.md</file>\n"));
-            instructions.push_str(&format!("<description>{}</description>\n", rule.frontmatter.description));
+            instructions.push_str(&format!(
+                "<description>{}</description>\n",
+                rule.frontmatter.description
+            ));
             if !rule.frontmatter.apply_to.is_empty() {
                 instructions.push_str(&format!(
                     "<applyTo>{}</applyTo>\n",
@@ -2557,12 +2684,7 @@ impl RulesHook {
 
         let budget = self.config.attach_budget;
         for rule in in_play_matched.into_iter().chain(agent_scoped) {
-            let block = format!(
-                "\n### {} ({})\n{}",
-                rule.name(),
-                rule.scope,
-                rule.body
-            );
+            let block = format!("\n### {} ({})\n{}", rule.name(), rule.scope, rule.body);
             if out.is_empty() {
                 out.push_str("\n## Attached — files in play this session\n");
             }
@@ -2635,6 +2757,13 @@ impl RulesHook {
         agg: &mut DiscoveryAgg,
         emit: Option<&DiscoveryEmit>,
     ) -> Vec<AgentsMd> {
+        // Snapshot mode: the maintained floor state + the body catalog.
+        if self.config.snapshot_enabled
+            && let Some(out) =
+                self.discover_agents_md_via_snapshot(roots.clone(), ws, seeds, agg, emit)
+        {
+            return out;
+        }
         let mut out: Vec<AgentsMd> = Vec::new();
         // Dedupe by CANONICALISED path: a repo root from `git rev-parse` is
         // canonical (macOS `/var` → `/private/var`), while the workspace path
@@ -2701,11 +2830,9 @@ impl RulesHook {
                 scan_agents_md(&root)
             };
             for (path, is_root) in candidates {
-                if let Some(md) = self.load_agents_md(
-                    &path,
-                    format!("repo:{}", root.display()),
-                    is_root,
-                ) && seen.insert(canon(&path))
+                if let Some(md) =
+                    self.load_agents_md(&path, format!("repo:{}", root.display()), is_root)
+                    && seen.insert(canon(&path))
                 {
                     out.push(md);
                 }
@@ -2836,12 +2963,18 @@ impl RulesHook {
         let mut nested_attached: Vec<&AgentsMd> = Vec::new();
         let mut nested_indexed: Vec<&AgentsMd> = Vec::new();
 
+        // The in-play paths are canonicalized for the DIR match: the same
+        // AGENTS.md can enter the discovery list under either spelling (the
+        // live walk reports raw paths, the ancestral seed walk reports
+        // canonical ones — on macOS the temp dir's `/var` aliases its
+        // `/private/var`), and a spelling-sensitive prefix check makes the
+        // attach decision depend on which source won the dedup. The match
+        // is on the DIRECTORY, not the spelling.
+        let in_play_canon: Vec<PathBuf> = in_play.iter().map(|p| canon_loose(p)).collect();
+
         for md in &agents {
             if md.is_root {
-                let key = md
-                    .path
-                    .canonicalize()
-                    .unwrap_or_else(|_| md.path.clone());
+                let key = md.path.canonicalize().unwrap_or_else(|_| md.path.clone());
                 let key = key.to_string_lossy();
                 if root_agents_delivered(alias, session_id, &key) {
                     root_pointers.push(md);
@@ -2850,7 +2983,8 @@ impl RulesHook {
                     record_root_agents_delivered(alias, session_id, &key);
                 }
             } else {
-                let under_dir = in_play.iter().any(|p| p.starts_with(&md.dir));
+                let dir_canon = canon_loose(&md.dir);
+                let under_dir = in_play_canon.iter().any(|p| p.starts_with(&dir_canon));
                 if under_dir {
                     nested_attached.push(md);
                 } else {
@@ -2905,8 +3039,7 @@ impl RulesHook {
         // 3. Nested attached bodies (in-play dir match).
         let mut nested_budget = self.config.attach_budget.min(remaining);
         for md in nested_attached {
-            let block =
-                format!("### {} {}\n{}", md.scope, md.path.display(), md.body);
+            let block = format!("### {} {}\n{}", md.scope, md.path.display(), md.body);
             if nested_budget == 0 {
                 break;
             }
@@ -3013,7 +3146,7 @@ impl RulesHook {
                     out.push_str(&head);
                     budget -= head.len();
                     if !tail.is_empty() && budget > 0 {
-                        out.push_str(&head_truncate(&tail, budget));
+                        out.push_str(head_truncate(&tail, budget));
                     }
                     out.push_str("\n[... instruction index truncated]\n");
                 } else {
@@ -3023,13 +3156,14 @@ impl RulesHook {
                     let close_len = "</instructions>\n".len();
                     let inner_budget = budget.saturating_sub(open_len + close_len);
                     out.push_str("<instructions>\n");
-                    let body = &manifest[open_len..manifest.rfind("</instructions>").unwrap_or(manifest.len())];
-                    out.push_str(&head_truncate(body, inner_budget));
+                    let body = &manifest
+                        [open_len..manifest.rfind("</instructions>").unwrap_or(manifest.len())];
+                    out.push_str(head_truncate(body, inner_budget));
                     out.push_str("\n[... instruction index truncated]\n");
                     out.push_str("</instructions>\n");
                 }
             } else {
-                out.push_str(&head_truncate(&manifest, budget));
+                out.push_str(head_truncate(&manifest, budget));
                 out.push_str("\n[... instruction index truncated]\n");
             }
             out
@@ -3050,6 +3184,390 @@ impl RulesHook {
             manifest_truncated,
             discovery,
         )
+    }
+}
+
+/// The memoized rules block build: the block bytes plus the count surface
+/// the injection row reports. The render memo's value in snapshot mode — a
+/// memo hit serves these bytes with zero filesystem work.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockBuild {
+    pub block: String,
+    pub manifest_count: usize,
+    pub attached_count: usize,
+    pub attached_chars: usize,
+    pub manifest_chars: usize,
+    pub agents_md_chars: usize,
+    pub manifest_truncated: bool,
+}
+
+impl RulesHook {
+    // ── The snapshot read path (V46) ─────────────────────────────
+    //
+    // Every per-turn read serves from the event-maintained snapshot state;
+    // the V45 engine above stays intact as the fallback (a watcher that
+    // cannot start, the kill switch, or `snapshot_enabled: false`). A cold
+    // floor runs the SAME bounded walk the V45 engine runs, on a dedicated
+    // thread, and the caller joins it — the turn-1 cost is unchanged.
+
+    /// The memo key: (snapshot revision, alias, session, in-play set,
+    /// delivered-roots epoch, workspace, the config's scope/budget fields).
+    /// Any member changing produces a different key and a fresh render —
+    /// the prompt_memo key law, applied to the rules block.
+    fn memo_key(&self, ctx: &PromptBuildHookContext) -> u64 {
+        let st = super::rules_snapshot::snapshot_state();
+        let mut hasher = crate::agent::prompt_memo::KeyHasher::new();
+        hasher.str(&st.revision().to_string());
+        hasher.str(ctx.alias());
+        hasher.str(ctx.session_id());
+        let mut in_play = read_in_play_paths(ctx.alias(), ctx.session_id());
+        in_play.sort();
+        for path in in_play {
+            hasher.str(&path);
+        }
+        hasher.str(&delivered_roots_epoch(ctx.alias(), ctx.session_id()).to_string());
+        hasher.str(&ctx.workspace().display().to_string());
+        hasher.str(&self.config.global_dir);
+        hasher.str(&self.config.workspace_dir);
+        hasher.bool(self.config.repo_discovery);
+        hasher.str(&self.config.repo_roots_max.to_string());
+        hasher.str(&self.config.manifest_budget.to_string());
+        hasher.str(&self.config.attach_budget.to_string());
+        hasher.finish()
+    }
+
+    /// Build the block from the SNAPSHOT state (the memo-miss render).
+    fn build_block_snapshot(&self, ctx: &PromptBuildHookContext) -> BlockBuild {
+        let mut discovery = DiscoveryAgg::default();
+        let rules = self.dedup_by_name(self.discover(ctx, &mut discovery));
+        let manifest = self.render_manifest(&rules);
+        let (attach, attached_count, attached_chars) =
+            self.build_attach_block(&rules, ctx.alias(), ctx.session_id());
+        let (agents_md_block, _delivered) = self.build_agents_md_block(ctx, &mut discovery);
+
+        // The manifest budget (identical to the V45 path above).
+        let mut manifest_truncated = false;
+        let manifest = if manifest.len() > self.config.manifest_budget {
+            manifest_truncated = true;
+            let mut budget = self.config.manifest_budget;
+            let mut out = String::new();
+            if let Some((head, tail)) = split_manifest_tail(&manifest) {
+                if head.len() <= budget {
+                    out.push_str(&head);
+                    budget -= head.len();
+                    if !tail.is_empty() && budget > 0 {
+                        out.push_str(&head_truncate(&tail, budget));
+                    }
+                    out.push_str("\n[... instruction index truncated]\n");
+                } else {
+                    let open_len = "<instructions>\n".len();
+                    let close_len = "</instructions>\n".len();
+                    let inner_budget = budget.saturating_sub(open_len + close_len);
+                    out.push_str("<instructions>\n");
+                    let body = &manifest
+                        [open_len..manifest.rfind("</instructions>").unwrap_or(manifest.len())];
+                    out.push_str(head_truncate(body, inner_budget));
+                    out.push_str("\n[... instruction index truncated]\n");
+                    out.push_str("</instructions>\n");
+                }
+            } else {
+                out.push_str(head_truncate(&manifest, budget));
+                out.push_str("\n[... instruction index truncated]\n");
+            }
+            out
+        } else {
+            manifest
+        };
+
+        let mut block = manifest.clone();
+        block.push_str(&attach);
+        block.push_str(&agents_md_block);
+        BlockBuild {
+            block,
+            manifest_count: rules.len(),
+            attached_count,
+            attached_chars,
+            manifest_chars: manifest.len(),
+            agents_md_chars: agents_md_block.len(),
+            manifest_truncated,
+        }
+    }
+
+    /// Discover rules from the snapshot state. Returns `None` when the
+    /// snapshot cannot serve (fallback mode) — the V45 engine runs instead.
+    fn discover_via_snapshot(
+        &self,
+        ctx: &PromptBuildHookContext,
+        agg: &mut DiscoveryAgg,
+    ) -> Option<Vec<Rule>> {
+        let st = super::rules_snapshot::snapshot_state();
+        if st.mode() != zeroclaw_infra::fsnapshot::SnapshotMode::Watching {
+            return None;
+        }
+        let mut rules: Vec<Rule> = Vec::new();
+
+        // Global scope (absolute path).
+        if !self.config.global_dir.is_empty() {
+            let dir = PathBuf::from(&self.config.global_dir);
+            if let Some(listing) = st.ensure_listing(&dir)
+                && listing.exists
+            {
+                for p in &listing.files {
+                    if let Some(entry) = st.rule(p) {
+                        rules.push(Self::rule_from_entry(p, &entry, "global".to_string(), &dir));
+                    }
+                }
+            } else {
+                log_once(
+                    &format!("rules-global-dir-missing:{}", self.config.global_dir),
+                    "rules hook: global rules dir missing; skipping global scope",
+                );
+            }
+        }
+
+        // Workspace scope (workspace-relative).
+        let ws_dir = ctx.workspace().join(&self.config.workspace_dir);
+        if let Some(listing) = st.ensure_listing(&ws_dir)
+            && listing.exists
+        {
+            for p in &listing.files {
+                if let Some(entry) = st.rule(p) {
+                    rules.push(Self::rule_from_entry(
+                        p,
+                        &entry,
+                        "workspace".to_string(),
+                        &ws_dir,
+                    ));
+                }
+            }
+        }
+
+        // Repo scope (dynamic, from the working dir of in-play paths first,
+        // then the session workspace) — the same shape as the V45 engine,
+        // sourced from the maintained listings.
+        if self.config.repo_discovery {
+            let repo_roots = self.resolve_repo_roots(ctx, agg);
+            for root in repo_roots {
+                let rules_root = root.join(".agents").join("rules");
+                if let Some(listing) = st.ensure_listing(&rules_root)
+                    && listing.exists
+                {
+                    for p in &listing.files {
+                        if let Some(entry) = st.rule(p) {
+                            rules.push(Self::rule_from_entry(
+                                p,
+                                &entry,
+                                format!("repo:{}", root.display()),
+                                &rules_root,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(rules)
+    }
+
+    /// Build a V45 `Rule` from a catalog entry (same shape `load_rule`
+    /// produced, sourced from the catalog instead of a stat + read).
+    fn rule_from_entry(
+        path: &Path,
+        entry: &super::rules_snapshot::RuleEntry,
+        scope: String,
+        scope_root: &Path,
+    ) -> Rule {
+        let depth = path
+            .strip_prefix(scope_root)
+            .map(|rel| rel.components().count())
+            .unwrap_or(0);
+        Rule {
+            path: path.to_path_buf(),
+            frontmatter: entry.frontmatter.clone(),
+            scope,
+            mtime_secs: entry.mtime_secs,
+            body: entry.body.clone(),
+            depth,
+        }
+    }
+
+    /// Resolve repo roots from the snapshot state: the maintained floor
+    /// roots, then the in-play refinement through the in-memory longest-
+    /// prefix root map (the git spawn's replacement), with the stat-only
+    /// ancestor walk for a path outside the known set. The
+    /// most-recently-modified ordering reads the RECORDED rules-dir mtimes
+    /// (event-maintained), never a per-turn stat.
+    fn resolve_repo_roots_via_snapshot(
+        &self,
+        ctx: &PromptBuildHookContext,
+        agg: &mut DiscoveryAgg,
+    ) -> Option<Vec<PathBuf>> {
+        let st = super::rules_snapshot::snapshot_state();
+        if st.mode() != zeroclaw_infra::fsnapshot::SnapshotMode::Watching {
+            return None;
+        }
+        let ws = ctx.workspace();
+        let emit = DiscoveryEmit::from_ctx(ctx);
+        let ttl = std::time::Duration::from_secs(
+            self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS),
+        );
+        let read = st.read_floor(ws, ttl, emit.as_ref())?;
+        agg.absorb(&read);
+
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for root in &read.roots {
+            if seen.insert(root.clone()) {
+                roots.push(root.clone());
+            }
+        }
+
+        // In-play refinement: the root map first (zero syscalls); a path
+        // outside the known set takes the stat-only ancestor walk (the V45
+        // `collect_ancestral_markers`), and a root it finds is registered
+        // (its corpus listed once, its watches armed).
+        let in_play = read_in_play_paths(ctx.alias(), ctx.session_id());
+        for path in in_play {
+            let p = Path::new(&path);
+            let anchored = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                ctx.workspace().join(p)
+            };
+            let dir = if anchored.is_file() {
+                anchored.parent().map(Path::to_path_buf).unwrap_or_default()
+            } else {
+                anchored.clone()
+            };
+            if let Some(root) = st.longest_prefix_root(&dir) {
+                if seen.insert(root.clone()) && roots.len() < self.config.repo_roots_max as usize {
+                    roots.push(root);
+                }
+            } else {
+                let (found, _) = collect_ancestral_markers(ws, std::slice::from_ref(&anchored));
+                for r in found {
+                    if seen.insert(r.clone()) && roots.len() < self.config.repo_roots_max as usize {
+                        st.register_refined_root(ws, &r);
+                        roots.push(r);
+                    }
+                }
+            }
+        }
+
+        // Most-recently-modified first (recorded mtimes); overflow logged.
+        roots.sort_by_key(|r| std::cmp::Reverse(st.root_rules_mtime(r)));
+        if roots.len() > self.config.repo_roots_max as usize {
+            log_once(
+                "rules-repo-roots-overflow",
+                "rules hook: repo roots exceed repo_roots_max; truncating",
+            );
+            roots.truncate(self.config.repo_roots_max as usize);
+        }
+        Some(roots)
+    }
+
+    /// Discover AGENTS.md delivery items from the snapshot state: the same
+    /// classification law as the V45 engine (repo-first, deepest-first,
+    /// canonical dedup, workspace root = engine bootstrap), sourced from
+    /// the maintained floor state and the body catalog. Out-of-floor roots
+    /// (in-play paths into another checkout) serve their recursive scan
+    /// from the state's per-root cache, maintained by events.
+    fn discover_agents_md_via_snapshot(
+        &self,
+        roots: Vec<PathBuf>,
+        ws: &Path,
+        seeds: &[PathBuf],
+        agg: &mut DiscoveryAgg,
+        emit: Option<&DiscoveryEmit>,
+    ) -> Option<Vec<AgentsMd>> {
+        let st = super::rules_snapshot::snapshot_state();
+        if st.mode() != zeroclaw_infra::fsnapshot::SnapshotMode::Watching {
+            return None;
+        }
+        let mut out: Vec<AgentsMd> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+
+        let floor_agents = st.read_floor(
+            ws,
+            std::time::Duration::from_secs(
+                self.config.discovery_ttl_secs.max(MIN_DISCOVERY_TTL_SECS),
+            ),
+            emit,
+        )?;
+        agg.absorb(&floor_agents);
+        let mut floor_agents = floor_agents.agents_md;
+        let (_, ancestral_agents) = collect_ancestral_markers(ws, seeds);
+        floor_agents.extend(ancestral_agents);
+        let ws_canon = canon(ws);
+        let floor_agents_canon: Vec<(PathBuf, PathBuf)> =
+            floor_agents.iter().map(|p| (canon(p), p.clone())).collect();
+
+        let mut roots = roots;
+        roots.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let root_canon = canon(&root);
+            let candidates: Vec<(PathBuf, bool)> = if root_canon.starts_with(&ws_canon) {
+                floor_agents_canon
+                    .iter()
+                    .filter(|(canon_p, _)| canon_p.starts_with(&root_canon))
+                    .map(|(canon_p, p)| {
+                        let is_root = canon_p
+                            .parent()
+                            .map(|d| d == root_canon.as_path())
+                            .unwrap_or(false);
+                        (p.clone(), is_root)
+                    })
+                    .collect()
+            } else {
+                st.external_agents_for(&root)
+            };
+            for (path, is_root) in candidates {
+                if let Some(entry) = st.agents_body(&path)
+                    && seen.insert(canon(&path))
+                {
+                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    out.push(AgentsMd {
+                        path,
+                        dir,
+                        scope: format!("repo:{}", root.display()),
+                        is_root,
+                        body: entry.body.clone(),
+                    });
+                }
+            }
+        }
+
+        // Workspace scope — nested AGENTS.md only (root = engine bootstrap).
+        if ws.is_dir() {
+            for (canon_p, path) in &floor_agents_canon {
+                let is_root = canon_p
+                    .parent()
+                    .map(|d| d == ws_canon.as_path())
+                    .unwrap_or(false);
+                if is_root {
+                    continue;
+                }
+                if let Some(entry) = st.agents_body(path)
+                    && seen.insert(canon_p.clone())
+                {
+                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    out.push(AgentsMd {
+                        path: path.clone(),
+                        dir,
+                        scope: "workspace".to_string(),
+                        is_root: false,
+                        body: entry.body.clone(),
+                    });
+                }
+            }
+        }
+
+        out.sort_by(|a, b| a.scope.cmp(&b.scope).then(a.path.cmp(&b.path)));
+        Some(out)
     }
 }
 
@@ -3119,10 +3637,7 @@ fn split_manifest_tail(manifest: &str) -> Option<(String, String)> {
     match manifest.find(close_marker) {
         Some(idx) => {
             let end = idx + close_marker.len();
-            Some((
-                manifest[..end].to_string(),
-                manifest[end..].to_string(),
-            ))
+            Some((manifest[..end].to_string(), manifest[end..].to_string()))
         }
         None => Some((manifest.to_string(), String::new())),
     }
@@ -3145,21 +3660,109 @@ impl HookHandler for RulesHook {
     ) -> HookResult<String> {
         self.record_turn(ctx);
         let build_start = std::time::Instant::now();
-        let (
-            block,
-            manifest_count,
-            attached_count,
-            attached_chars,
-            manifest_chars,
-            agents_md_chars,
-            manifest_truncated,
-            discovery,
-        ) = self.build_block(ctx);
+        // Snapshot mode: the render memo first. A turn whose key is
+        // unchanged (same snapshot revision, session shape, in-play set,
+        // delivery epoch, workspace, config budgets) serves the stored
+        // block bytes with ZERO filesystem work — the hit path this lane
+        // exists for. The fallback engine never memoizes: its per-turn
+        // stat validation must see fresh state every turn.
+        let (block_build, discovery, memo_hit) = if self.config.snapshot_enabled {
+            let st = super::rules_snapshot::snapshot_state();
+            if st.mode() == zeroclaw_infra::fsnapshot::SnapshotMode::Watching {
+                let key = self.memo_key(ctx);
+                let build = st.memo_get_or_render(key, || self.build_block_snapshot(ctx));
+                (build, DiscoveryAgg::all_hits(), true)
+            } else {
+                let (
+                    block,
+                    manifest_count,
+                    attached_count,
+                    attached_chars,
+                    manifest_chars,
+                    agents_md_chars,
+                    manifest_truncated,
+                    discovery,
+                ) = self.build_block(ctx);
+                (
+                    Arc::new(BlockBuild {
+                        block,
+                        manifest_count,
+                        attached_count,
+                        attached_chars,
+                        manifest_chars,
+                        agents_md_chars,
+                        manifest_truncated,
+                    }),
+                    discovery,
+                    false,
+                )
+            }
+        } else {
+            let (
+                block,
+                manifest_count,
+                attached_count,
+                attached_chars,
+                manifest_chars,
+                agents_md_chars,
+                manifest_truncated,
+                discovery,
+            ) = self.build_block(ctx);
+            (
+                Arc::new(BlockBuild {
+                    block,
+                    manifest_count,
+                    attached_count,
+                    attached_chars,
+                    manifest_chars,
+                    agents_md_chars,
+                    manifest_truncated,
+                }),
+                discovery,
+                false,
+            )
+        };
         let build_duration = build_start.elapsed();
+        // Clone the fields out of the Arc (a memo hit shares the build with
+        // the memo table; the clone is a few KB of memcpy, ~µs).
+        let block = block_build.block.clone();
+        let manifest_count = block_build.manifest_count;
+        let attached_count = block_build.attached_count;
+        let attached_chars = block_build.attached_chars;
+        let manifest_chars = block_build.manifest_chars;
+        let agents_md_chars = block_build.agents_md_chars;
+        let manifest_truncated = block_build.manifest_truncated;
         let injected_chars = block.len();
         let stats = DiscoveryStats::snapshot();
-        let (prompt_memo_hits, prompt_memo_misses) =
-            crate::agent::prompt_memo::prompt_memo_stats();
+        let (prompt_memo_hits, prompt_memo_misses) = crate::agent::prompt_memo::prompt_memo_stats();
+        let snapshot_state_ref = if self.config.snapshot_enabled {
+            Some(super::rules_snapshot::snapshot_state())
+        } else {
+            None
+        };
+        let (render_memo_hits, render_memo_misses) = snapshot_state_ref
+            .as_ref()
+            .map(|st| st.memo_stats())
+            .unwrap_or((0, 0));
+        let snapshot_revision = snapshot_state_ref
+            .as_ref()
+            .map(|st| st.revision())
+            .unwrap_or(0);
+        let snapshot_mode = snapshot_state_ref
+            .as_ref()
+            .map(|st| st.mode().as_str().to_string())
+            .unwrap_or_else(|| "disabled".to_string());
+        let (snapshot_watch_count, snapshot_backstops, snapshot_last_backstop) = snapshot_state_ref
+            .as_ref()
+            .and_then(|st| st.service_metrics())
+            .map(|m| {
+                (
+                    m.watch_count.load(std::sync::atomic::Ordering::SeqCst),
+                    m.rescans_total(),
+                    m.last_rescan_reason(),
+                )
+            })
+            .unwrap_or((0, 0, "none"));
 
         // The rules.hook observer event: the hook's own span under the turn's
         // gen_ai.agent.invoke (the same nesting memory.store/memory.recall
@@ -3179,6 +3782,11 @@ impl HookHandler for RulesHook {
                 discovery_walk_ms: u64::try_from(discovery.walk_ms).unwrap_or(u64::MAX),
                 discovery_wait_ms: u64::try_from(discovery.wait_ms).unwrap_or(u64::MAX),
                 discovery_stale_served: discovery.stale_serves > 0,
+                snapshot_revision,
+                render_memo_hit: memo_hit,
+                render_memo_hits,
+                render_memo_misses,
+                snapshot_mode: snapshot_mode.clone(),
             });
         }
 
@@ -3205,6 +3813,14 @@ impl HookHandler for RulesHook {
                     "discovery_walk_ms": discovery.walk_ms,
                     "discovery_wait_ms": discovery.wait_ms,
                     "discovery_stale_served": discovery.stale_serves > 0,
+                    "snapshot_revision": snapshot_revision,
+                    "render_memo_hit": memo_hit,
+                    "render_memo_hits": render_memo_hits,
+                    "render_memo_misses": render_memo_misses,
+                    "snapshot_mode": snapshot_mode,
+                    "snapshot_watch_count": snapshot_watch_count,
+                    "snapshot_backstops": snapshot_backstops,
+                    "snapshot_last_backstop": snapshot_last_backstop,
                 })),
             "rules.hook"
         );
@@ -3257,10 +3873,7 @@ impl HookHandler for RulesHook {
             return;
         }
         let invocation_id = context.invocation_id();
-        let turn_id = invocation_id
-            .split(':')
-            .next()
-            .unwrap_or(invocation_id);
+        let turn_id = invocation_id.split(':').next().unwrap_or(invocation_id);
         // turn_id → (alias, session_id) is the correlation key: the prompt
         // build records the turn's session, and tool events are attributed to
         // that same session. We look it up through the turn→session map.
@@ -3312,7 +3925,10 @@ pub(crate) fn record_turn_session(turn_id: &str, alias: &str, session_id: &str) 
             map.remove(&k);
         }
     }
-    map.insert(turn_id.to_string(), (alias.to_string(), session_id.to_string()));
+    map.insert(
+        turn_id.to_string(),
+        (alias.to_string(), session_id.to_string()),
+    );
 }
 
 /// Read paths (resolution-only), keyed separately so repo-scope refinement can
@@ -3339,7 +3955,7 @@ fn record_read_path(alias: &str, session_id: &str, path: &str) {
 
 static LOGGED_CONDITIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn log_once(condition: &str, message: &str) {
+pub(crate) fn log_once(condition: &str, message: &str) {
     let mut guard = LOGGED_CONDITIONS.lock().unwrap_or_else(|p| p.into_inner());
     let set = guard.get_or_insert_with(HashSet::new);
     if set.insert(condition.to_string()) {
@@ -3356,8 +3972,8 @@ fn log_once(condition: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observability::{Observer, ObserverEvent};
     use crate::observability::traits::ObserverMetric;
+    use crate::observability::{Observer, ObserverEvent};
 
     #[test]
     fn scan_rules_dir_does_not_follow_symlink_dirs() {
@@ -3412,7 +4028,11 @@ mod tests {
             .iter()
             .filter(|(p, _)| p.file_name().map(|n| n == "AGENTS.md").unwrap_or(false))
             .collect();
-        assert_eq!(real.len(), 2, "root + nested only, no symlink re-scan; got {found:?}");
+        assert_eq!(
+            real.len(),
+            2,
+            "root + nested only, no symlink re-scan; got {found:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3471,12 +4091,16 @@ mod tests {
 
     #[test]
     fn parse_frontmatter_scalar_and_list_apply_to() {
-        let fm = parse_frontmatter("name: foo\ndescription: when\napplyTo: \"*.rs, *.go\"\ncore: true\n").unwrap();
+        let fm = parse_frontmatter(
+            "name: foo\ndescription: when\napplyTo: \"*.rs, *.go\"\ncore: true\n",
+        )
+        .unwrap();
         assert_eq!(fm.name, "foo");
         assert_eq!(fm.apply_to, vec!["*.rs".to_string(), "*.go".to_string()]);
         assert!(fm.core);
 
-        let fm = parse_frontmatter("applyTo:\n  - '*.rs'\n  - '*.go'\nagents:\n  - director\n").unwrap();
+        let fm =
+            parse_frontmatter("applyTo:\n  - '*.rs'\n  - '*.go'\nagents:\n  - director\n").unwrap();
         assert_eq!(fm.apply_to.len(), 2);
         assert_eq!(fm.agents, vec!["director".to_string()]);
     }
@@ -3501,9 +4125,18 @@ mod tests {
     fn extract_core_block_yields_only_marked_lines() {
         let body = "leading prose\n<!-- core -->\nALWAYS LAW ONE\nALWAYS LAW TWO\n<!-- core -->\ntrailing prose\n";
         let out = extract_core_block(body).expect("even markers extract");
-        assert_eq!(out, "ALWAYS LAW ONE\nALWAYS LAW TWO", "only the marked lines are emitted");
-        assert!(!out.contains("leading prose"), "text before the open marker is dropped");
-        assert!(!out.contains("trailing prose"), "text after the close marker is dropped");
+        assert_eq!(
+            out, "ALWAYS LAW ONE\nALWAYS LAW TWO",
+            "only the marked lines are emitted"
+        );
+        assert!(
+            !out.contains("leading prose"),
+            "text before the open marker is dropped"
+        );
+        assert!(
+            !out.contains("trailing prose"),
+            "text after the close marker is dropped"
+        );
     }
 
     #[test]
@@ -3513,8 +4146,14 @@ mod tests {
         // pairs: l.21/23 and l.133/135).
         let body = "<!-- core -->\nPAIR ONE\n<!-- core -->\nbetween\n<!-- core -->\nPAIR TWO\n<!-- core -->\n";
         let out = extract_core_block(body).expect("two even pairs extract");
-        assert_eq!(out, "PAIR ONE\nPAIR TWO", "both pairs' interiors are emitted");
-        assert!(!out.contains("between"), "text between the pairs is dropped");
+        assert_eq!(
+            out, "PAIR ONE\nPAIR TWO",
+            "both pairs' interiors are emitted"
+        );
+        assert!(
+            !out.contains("between"),
+            "text between the pairs is dropped"
+        );
     }
 
     #[test]
@@ -3522,12 +4161,19 @@ mod tests {
         // An odd marker count (unclosed pair) yields NO extraction — never
         // capture-to-EOF (the odd-marker parity guarantee).
         let body = "<!-- core -->\nALWAYS LAW\n(unclosed)";
-        assert!(extract_core_block(body).is_none(), "odd markers → no extraction");
+        assert!(
+            extract_core_block(body).is_none(),
+            "odd markers → no extraction"
+        );
     }
 
     #[test]
     fn extract_core_block_no_markers_yields_empty() {
-        assert_eq!(extract_core_block("no markers here\n").unwrap(), "", "no markers → empty block");
+        assert_eq!(
+            extract_core_block("no markers here\n").unwrap(),
+            "",
+            "no markers → empty block"
+        );
     }
 
     #[test]
@@ -3671,7 +4317,10 @@ mod tests {
         ];
         let deduped = hook.dedup_by_name(rules);
         assert_eq!(deduped.len(), 2);
-        let ed = deduped.iter().find(|r| r.name() == "event-driven-swarm").unwrap();
+        let ed = deduped
+            .iter()
+            .find(|r| r.name() == "event-driven-swarm")
+            .unwrap();
         assert_eq!(ed.scope, "repo:/repo");
     }
 
@@ -3850,12 +4499,7 @@ mod tests {
         });
         // Write hook needs the config passed; it's already set. Use the hook's
         // block builder directly by invoking the prompt hook.
-        let ctx = PromptBuildHookContext::new(
-            "director",
-            ws.clone(),
-            "sess-1",
-            "turn-9",
-        );
+        let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-1", "turn-9");
         match hook
             .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
             .await
@@ -3865,9 +4509,18 @@ mod tests {
                 assert!(prompt.contains("<instructions>"), "manifest present");
                 assert!(prompt.contains("event-driven-swarm"), "rule indexed");
                 assert!(prompt.contains("quorum-review"), "rule indexed");
-                assert!(prompt.contains("## Core (never skipped)"), "core block present");
-                assert!(prompt.contains("Never sleep-poll"), "marked core line injected");
-                assert!(prompt.contains("Second core line."), "second marked line injected");
+                assert!(
+                    prompt.contains("## Core (never skipped)"),
+                    "core block present"
+                );
+                assert!(
+                    prompt.contains("Never sleep-poll"),
+                    "marked core line injected"
+                );
+                assert!(
+                    prompt.contains("Second core line."),
+                    "second marked line injected"
+                );
                 assert!(
                     prompt.contains("<!-- from event-driven-swarm -->"),
                     "the core block carries the source rule name as a comment prefix"
@@ -3955,7 +4608,16 @@ mod tests {
         let _ = std::process::Command::new("git")
             .arg("-C")
             .arg(&repo)
-            .args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "seed"])
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "seed",
+            ])
             .status();
 
         let hook = RulesHook::new(RulesHookConfig {
@@ -3985,7 +4647,9 @@ mod tests {
         // so compare canonicalized.
         let expected = repo.canonicalize().unwrap_or(repo.clone());
         assert!(
-            roots.iter().any(|r| r.canonicalize().map(|c| c == expected).unwrap_or(false)),
+            roots
+                .iter()
+                .any(|r| r.canonicalize().map(|c| c == expected).unwrap_or(false)),
             "a workspace-relative in-play path must resolve its nested repo root; got {roots:?}"
         );
 
@@ -4005,8 +4669,16 @@ mod tests {
             .iter()
             .map(|(p, is_root)| (*is_root, p.to_string_lossy().into_owned()))
             .collect();
-        assert!(by_name.iter().any(|(r, p)| *r && p.ends_with("AGENTS.md") && !p.contains("/sub/")));
-        assert!(by_name.iter().any(|(r, p)| !*r && p.contains("/sub/AGENTS.md")));
+        assert!(
+            by_name
+                .iter()
+                .any(|(r, p)| *r && p.ends_with("AGENTS.md") && !p.contains("/sub/"))
+        );
+        assert!(
+            by_name
+                .iter()
+                .any(|(r, p)| !*r && p.contains("/sub/AGENTS.md"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4037,12 +4709,16 @@ mod tests {
         );
         // No marker descends INTO `.git/` internals.
         assert!(
-            !markers.iter().any(|(p, _)| p.to_string_lossy().contains("/.git/index")),
+            !markers
+                .iter()
+                .any(|(p, _)| p.to_string_lossy().contains("/.git/index")),
             "`.git/` internals are pruned from markers; got {markers:?}"
         );
         // The `.git` dir itself IS a marker (signals the repo root).
         assert!(
-            markers.iter().any(|(p, k)| *k == MarkerKind::Git && p.ends_with(".git")),
+            markers
+                .iter()
+                .any(|(p, k)| *k == MarkerKind::Git && p.ends_with(".git")),
             "the `.git` dir itself is recorded as a marker"
         );
 
@@ -4069,16 +4745,28 @@ mod tests {
 
         // No marker/index descends into `.cargo`, `.cache`, or `target`.
         let s = |p: &Path| p.to_string_lossy().into_owned();
-        assert!(!markers.iter().any(|(p, _)| s(p).contains("/.cargo/")), ".cargo pruned");
-        assert!(!markers.iter().any(|(p, _)| s(p).contains("/.cache/")), ".cache pruned");
+        assert!(
+            !markers.iter().any(|(p, _)| s(p).contains("/.cargo/")),
+            ".cargo pruned"
+        );
+        assert!(
+            !markers.iter().any(|(p, _)| s(p).contains("/.cache/")),
+            ".cache pruned"
+        );
         assert!(
             !agents.iter().any(|p| s(p).contains("/target/AGENTS.md")),
             "gitignored target/ AGENTS.md is not indexed"
         );
         // `skill-lab.gen` is NOT pruned (a worktree-like dir can be a repo).
         let mut found_lab = roots.iter().any(|r| s(r).ends_with("skill-lab.gen"));
-        found_lab = found_lab || agents.iter().any(|p| s(p).ends_with("/skill-lab.gen/AGENTS.md"));
-        assert!(found_lab, "skill-lab.gen (a possible checkout) is still scanned");
+        found_lab = found_lab
+            || agents
+                .iter()
+                .any(|p| s(p).ends_with("/skill-lab.gen/AGENTS.md"));
+        assert!(
+            found_lab,
+            "skill-lab.gen (a possible checkout) is still scanned"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4184,9 +4872,14 @@ mod tests {
         );
         let (_r3, agents_after_ttl, walked_after_refresh) =
             discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
-        assert!(!walked_after_refresh, "the refreshed entry is a stat-only hit");
         assert!(
-            agents_after_ttl.iter().any(|p| p.ends_with("nested/AGENTS.md")),
+            !walked_after_refresh,
+            "the refreshed entry is a stat-only hit"
+        );
+        assert!(
+            agents_after_ttl
+                .iter()
+                .any(|p| p.ends_with("nested/AGENTS.md")),
             "the marker that appeared is discovered after the refresh; got {agents_after_ttl:?}"
         );
 
@@ -4201,12 +4894,21 @@ mod tests {
         std::fs::create_dir_all(dir.join("repo").join(".agents").join("rules")).unwrap();
         std::fs::write(dir.join("repo").join("AGENTS.md"), "law\n").unwrap();
 
-        warm_discovery(&dir);
+        warm_discovery_engine(&dir);
 
         let (roots, agents, walked) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
-        assert!(!walked, "after warm-up the turn is a stat-only hit (no walk)");
-        assert!(roots.iter().any(|r| r.ends_with("repo")), "warm found the repo");
-        assert!(agents.iter().any(|p| p.ends_with("AGENTS.md")), "warm indexed AGENTS.md");
+        assert!(
+            !walked,
+            "after warm-up the turn is a stat-only hit (no walk)"
+        );
+        assert!(
+            roots.iter().any(|r| r.ends_with("repo")),
+            "warm found the repo"
+        );
+        assert!(
+            agents.iter().any(|p| p.ends_with("AGENTS.md")),
+            "warm indexed AGENTS.md"
+        );
 
         // A missing floor is a no-op, never a panic.
         warm_discovery(&dir.join("does-not-exist"));
@@ -4325,8 +5027,8 @@ mod tests {
         std::fs::write(dir_a.join("repo-a").join("AGENTS.md"), "law-a\n").unwrap();
         std::fs::create_dir_all(dir_b.join("repo-b").join(".agents").join("rules")).unwrap();
 
-        warm_discovery(&dir_a); // A: cached (a real walk happened).
-        warm_discovery(&dir_b); // B: cached through the synchronous warm path.
+        warm_discovery_engine(&dir_a); // A: cached (a real walk happened).
+        warm_discovery_engine(&dir_b); // B: cached through the synchronous warm path.
 
         // Invalidate A's recorded marker and slow its refresh walk: the next
         // A read serves stale and KICKS the walk, returning with the slot
@@ -4341,7 +5043,8 @@ mod tests {
             }
         }
         walk_floor_test_slowdown_set(&dir_a, std::time::Duration::from_millis(400));
-        let (_stale_roots, _stale_agents, stale_walked) = discover_floor_read_tuple(&dir_a, DISCOVERY_CACHE_TTL);
+        let (_stale_roots, _stale_agents, stale_walked) =
+            discover_floor_read_tuple(&dir_a, DISCOVERY_CACHE_TTL);
         assert!(
             !stale_walked,
             "A's invalidated read serves stale (the walk is kicked, not run inline)"
@@ -4436,6 +5139,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
 
@@ -4475,7 +5179,10 @@ mod tests {
         };
         assert_eq!(alias, "instr-agent");
         assert_eq!(turn_id.as_deref(), Some("turn-1"));
-        assert!(*duration > std::time::Duration::ZERO, "the build measured its duration");
+        assert!(
+            *duration > std::time::Duration::ZERO,
+            "the build measured its duration"
+        );
         assert!(*injected_chars > 0, "the rules block was injected");
         assert!(*manifest_count >= 1, "the manifest lists the probe rule");
         assert!(
@@ -4570,6 +5277,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
 
@@ -4602,13 +5310,15 @@ mod tests {
         let mut background_event = None;
         while std::time::Instant::now() < deadline {
             let events = obs.events();
-            if let Some(e) = events.iter().find(|e| matches!(
-                e,
-                ObserverEvent::RulesDiscovery {
-                    background: true,
-                    ..
-                }
-            )) {
+            if let Some(e) = events.iter().find(|e| {
+                matches!(
+                    e,
+                    ObserverEvent::RulesDiscovery {
+                        background: true,
+                        ..
+                    }
+                )
+            }) {
                 background_event = Some(e.clone());
                 break;
             }
@@ -4735,6 +5445,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
         let ctx = PromptBuildHookContext::new("budget-agent", dir.clone(), "sess-1", "turn-1")
@@ -5036,7 +5747,12 @@ mod tests {
         body_cache_counting_begin();
         let first = body_cache_load_pass(&hook, &dir);
         let (hits1, misses1) = body_cache_counting_take();
-        assert_eq!(first.len(), 3, "all three rules loaded; got {}", first.len());
+        assert_eq!(
+            first.len(),
+            3,
+            "all three rules loaded; got {}",
+            first.len()
+        );
         assert_eq!(misses1, 3, "first pass: one miss per file");
         assert_eq!(hits1, 0, "first pass: no hits yet");
 
@@ -5073,7 +5789,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zc-bodycache-b-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let changed = dir.join("rule-changed.md");
-        std::fs::write(dir.join("rule-still.md"), body_cache_rule_text("cache-still", "old")).unwrap();
+        std::fs::write(
+            dir.join("rule-still.md"),
+            body_cache_rule_text("cache-still", "old"),
+        )
+        .unwrap();
         std::fs::write(&changed, body_cache_rule_text("cache-changed", "OLD LAW")).unwrap();
 
         // Pass 1: both files miss (first load).
@@ -5083,7 +5803,11 @@ mod tests {
         assert_eq!(misses1, 2);
 
         // The touch: different-length content + a forced past mtime.
-        std::fs::write(&changed, body_cache_rule_text("cache-changed", "THE NEW LAW, longer")).unwrap();
+        std::fs::write(
+            &changed,
+            body_cache_rule_text("cache-changed", "THE NEW LAW, longer"),
+        )
+        .unwrap();
         {
             let f = std::fs::File::options().write(true).open(&changed).unwrap();
             let older = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
@@ -5145,7 +5869,10 @@ mod tests {
         assert_eq!(misses2, 1, "the added file's first load is a miss");
         assert_eq!(hits2, 1, "the pre-existing file stays a hit");
         let rendered_second = hook.render_manifest(&second);
-        assert!(rendered_second.contains("cache-add-gone-b"), "added rule renders");
+        assert!(
+            rendered_second.contains("cache-add-gone-b"),
+            "added rule renders"
+        );
         assert!(rendered_second.contains("cache-add-gone-a"));
 
         // DELETE A: the fresh listing drops it from the block.
@@ -5194,6 +5921,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
         let ctx = PromptBuildHookContext::new("director", dir.clone(), "sess-budget", "turn-1");
@@ -5234,12 +5962,12 @@ mod tests {
         // A floor that resembles a workspace: a nested repo with .git internals,
         // a heavy .cargo + .cache, a gitignored target/, and many leaf files.
         std::fs::create_dir_all(dir.join("repo").join(".git").join("objects")).unwrap();
-        std::fs::write(dir.join("repo").join(".git").join("objects").join("b1"), "x").unwrap();
         std::fs::write(
-            dir.join("repo").join("AGENTS.md"),
-            &"X".repeat(67_592),
+            dir.join("repo").join(".git").join("objects").join("b1"),
+            "x",
         )
         .unwrap();
+        std::fs::write(dir.join("repo").join("AGENTS.md"), &"X".repeat(67_592)).unwrap();
         std::fs::create_dir_all(dir.join(".cargo").join("registry").join("src")).unwrap();
         std::fs::create_dir_all(dir.join(".cache").join("uv")).unwrap();
         std::fs::write(dir.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
@@ -5258,7 +5986,10 @@ mod tests {
         let (roots1, agents1, walked1) = discover_floor_read_tuple(&dir, DISCOVERY_CACHE_TTL);
         let first_walk = t0.elapsed();
         assert!(walked1, "first call walks");
-        assert!(roots1.iter().any(|r| r.ends_with("repo")), "nested repo found");
+        assert!(
+            roots1.iter().any(|r| r.ends_with("repo")),
+            "nested repo found"
+        );
 
         // Stat-only turn (unchanged).
         let t0 = std::time::Instant::now();
@@ -5285,8 +6016,15 @@ mod tests {
 
         let stats = DiscoveryStats::snapshot();
         eprintln!("\n=== discovery timing report ===");
-        eprintln!("first walk:        {:?}  (agents_md files: {})", first_walk, agents1.len());
-        eprintln!("stat-only turn:    {:?}  (cache hit, no traversal)", stat_only);
+        eprintln!(
+            "first walk:        {:?}  (agents_md files: {})",
+            first_walk,
+            agents1.len()
+        );
+        eprintln!(
+            "stat-only turn:    {:?}  (cache hit, no traversal)",
+            stat_only
+        );
         eprintln!(
             "stale-serve turn:  {:?}  (SWR; the re-walk ran in the background)",
             stale_serve
@@ -5324,6 +6062,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
 
@@ -5374,6 +6113,7 @@ mod tests {
             global_dir: String::new(),
             workspace_dir: ".agents/rules".to_string(),
             repo_discovery: true,
+            snapshot_enabled: false, // pins the V45 fallback engine's contract
             ..RulesHookConfig::default()
         });
 
@@ -5383,7 +6123,10 @@ mod tests {
             .await
         {
             HookResult::Continue(p) => {
-                assert!(p.contains("PROJECT LAW: never sleep-poll"), "first turn delivers body");
+                assert!(
+                    p.contains("PROJECT LAW: never sleep-poll"),
+                    "first turn delivers body"
+                );
             }
             HookResult::Cancel(_) => panic!("must continue"),
         }
@@ -5601,7 +6344,10 @@ mod tests {
         // The nested pkg AGENTS.md is still discovered as nested.
         assert!(
             agents.iter().any(|a| {
-                a.path.to_string_lossy().ends_with("/checkout/pkg/AGENTS.md") && !a.is_root
+                a.path
+                    .to_string_lossy()
+                    .ends_with("/checkout/pkg/AGENTS.md")
+                    && !a.is_root
             }),
             "nested AGENTS.md must remain nested; got {agents:?}"
         );
@@ -5687,10 +6433,7 @@ mod tests {
             HookResult::Continue(p) => p,
             HookResult::Cancel(_) => panic!("must continue"),
         };
-        let second = match hook
-            .before_prompt_build_with_context(&ctx, first)
-            .await
-        {
+        let second = match hook.before_prompt_build_with_context(&ctx, first).await {
             HookResult::Continue(p) => p,
             HookResult::Cancel(_) => panic!("must continue"),
         };
@@ -5715,8 +6458,15 @@ mod tests {
     // all at deterministic seams (no process-global registry, no git
     // subprocess) so they are parallel-safe.
 
-    fn mk_rule(name: &str, scope: &str, depth: usize, desc: &str, body: &str,
-               apply_to: Option<&str>, agents: Option<&str>) -> Rule {
+    fn mk_rule(
+        name: &str,
+        scope: &str,
+        depth: usize,
+        desc: &str,
+        body: &str,
+        apply_to: Option<&str>,
+        agents: Option<&str>,
+    ) -> Rule {
         Rule {
             path: PathBuf::from(format!("/{scope}/{name}.md")),
             frontmatter: RuleFrontmatter {
@@ -5739,20 +6489,43 @@ mod tests {
         // deepest (highest depth) only; its description AND body win; the
         // shallow body is deduped out. This is the load→dedup→attach law.
         let hook = RulesHook::new(RulesHookConfig::default());
-        let shallow = mk_rule("shared", "repo:/r", 1, "N4-SHALLOW-DESC shallow shared rule", "N4-SHALLOW-BODY.\n", Some("**/*.n4"), None);
-        let deep = mk_rule("shared", "repo:/r", 3, "N4-DEEP-DESC deep shared rule", "N4-DEEP-BODY.\n", Some("**/*.n4"), None);
+        let shallow = mk_rule(
+            "shared",
+            "repo:/r",
+            1,
+            "N4-SHALLOW-DESC shallow shared rule",
+            "N4-SHALLOW-BODY.\n",
+            Some("**/*.n4"),
+            None,
+        );
+        let deep = mk_rule(
+            "shared",
+            "repo:/r",
+            3,
+            "N4-DEEP-DESC deep shared rule",
+            "N4-DEEP-BODY.\n",
+            Some("**/*.n4"),
+            None,
+        );
 
         let deduped = hook.dedup_by_name(vec![shallow.clone(), deep.clone()]);
         assert_eq!(deduped.len(), 1, "one 'shared' entry survives");
         let winner = &deduped[0];
         assert_eq!(winner.depth, 3, "deepest wins");
-        assert!(winner.frontmatter.description.contains("N4-DEEP-DESC"), "deepest description");
+        assert!(
+            winner.frontmatter.description.contains("N4-DEEP-DESC"),
+            "deepest description"
+        );
         assert!(winner.body.contains("N4-DEEP-BODY"), "deepest body");
 
         // And that same winner is the ONLY rule that attaches for an in-play `.n4`.
-        let (in_play, _agent) = partition_attach_rules(&deduped, "researcher", &["n4-repo/f.n4".to_string()]);
+        let (in_play, _agent) =
+            partition_attach_rules(&deduped, "researcher", &["n4-repo/f.n4".to_string()]);
         assert_eq!(in_play.len(), 1, "the surviving rule attaches in-play");
-        assert!(in_play[0].body.contains("N4-DEEP-BODY"), "the DEEP body attaches, never shallow");
+        assert!(
+            in_play[0].body.contains("N4-DEEP-BODY"),
+            "the DEEP body attaches, never shallow"
+        );
     }
 
     #[test]
@@ -5771,8 +6544,12 @@ mod tests {
         std::fs::write(&shallow_p, fm("shallow")).unwrap();
         std::fs::write(&deep_p, fm("deep")).unwrap();
 
-        let s = hook.load_rule(&shallow_p, "repo:/r".into(), &scope_root).unwrap();
-        let d = hook.load_rule(&deep_p, "repo:/r".into(), &scope_root).unwrap();
+        let s = hook
+            .load_rule(&shallow_p, "repo:/r".into(), &scope_root)
+            .unwrap();
+        let d = hook
+            .load_rule(&deep_p, "repo:/r".into(), &scope_root)
+            .unwrap();
         assert_eq!(s.depth, 1, "shared.md at scope root is depth 1");
         assert_eq!(d.depth, 3, "sub/deep/shared.md is depth 3");
         assert!(d.depth > s.depth, "nested path is deeper");
@@ -5786,10 +6563,23 @@ mod tests {
         // that includes the repo dirname (`n2-repo/app/build.gradle`) because
         // the bare pattern is `**/`-prefixed — the nested rule must land in the
         // in-play partition, not be missed.
-        let rule = mk_rule("n2-anchored", "repo:/r", 1, "binds on nested path", "N2-ANCHORED-BODY marker.\n", Some("**/*.gradle"), None);
+        let rule = mk_rule(
+            "n2-anchored",
+            "repo:/r",
+            1,
+            "binds on nested path",
+            "N2-ANCHORED-BODY marker.\n",
+            Some("**/*.gradle"),
+            None,
+        );
         let rules = vec![rule];
-        let (in_play, _agent) = partition_attach_rules(&rules, "gandalf", &["n2-repo/app/build.gradle".to_string()]);
-        assert_eq!(in_play.len(), 1, "nested applyTo matches scope-root-relative path");
+        let (in_play, _agent) =
+            partition_attach_rules(&rules, "gandalf", &["n2-repo/app/build.gradle".to_string()]);
+        assert_eq!(
+            in_play.len(),
+            1,
+            "nested applyTo matches scope-root-relative path"
+        );
         assert!(in_play[0].body.contains("N2-ANCHORED-BODY"));
     }
 
@@ -5800,14 +6590,33 @@ mod tests {
         // is large. The ordering law is that in-play rules attach FIRST, so
         // agent-scoped bulk cannot starve the specific edit-triggered law to
         // zero — the regression the scenario caught.
-        let chart_rule = mk_rule("declarative-pod-content", "repo:/r", 1, "binds when touching pod content", "U1-CHART-BODY declarative pod content law.\n", Some("ansible/roles/cheknet.zeroclaw/files/charts/zeroclaw/**"), None);
-        let coder_rule = mk_rule("coder-discipline-core", "repo:/r", 1, "binds for the coder agent", &format!("{}\n", "X".repeat(9000)), None, Some("coder"));
+        let chart_rule = mk_rule(
+            "declarative-pod-content",
+            "repo:/r",
+            1,
+            "binds when touching pod content",
+            "U1-CHART-BODY declarative pod content law.\n",
+            Some("ansible/roles/cheknet.zeroclaw/files/charts/zeroclaw/**"),
+            None,
+        );
+        let coder_rule = mk_rule(
+            "coder-discipline-core",
+            "repo:/r",
+            1,
+            "binds for the coder agent",
+            &format!("{}\n", "X".repeat(9000)),
+            None,
+            Some("coder"),
+        );
 
         let rules = vec![chart_rule.clone(), coder_rule.clone()];
         let (in_play, agent) = partition_attach_rules(&rules, "coder", &["debops-checknet/ansible/roles/cheknet.zeroclaw/files/charts/zeroclaw/templates/foo.j2".to_string()]);
         assert_eq!(agent.len(), 1, "coder rule is agent-scoped");
         assert_eq!(in_play.len(), 1, "chart rule is in-play matched");
-        assert!(in_play[0].body.contains("U1-CHART-BODY"), "the in-play body is preserved in its partition");
+        assert!(
+            in_play[0].body.contains("U1-CHART-BODY"),
+            "the in-play body is preserved in its partition"
+        );
 
         // The hook's attach ordering concatenates in-play FIRST, so the chart
         // body precedes the (oversized) agent-scoped body — the exact law that
@@ -5819,6 +6628,540 @@ mod tests {
             ordered[0].body.contains("U1-CHART-BODY"),
             "in-play rule is FIRST in attachment order, never starved"
         );
-        assert_eq!(ordered[1].name(), "coder-discipline-core", "agent-scoped rule follows");
+        assert_eq!(
+            ordered[1].name(),
+            "coder-discipline-core",
+            "agent-scoped rule follows"
+        );
+    }
+
+    // ── The snapshot engine (V46) ─────────────────────────────────────
+    //
+    // The fixture mirrors the prod floor shape (the Dec 21 measure): a
+    // workspace floor with top-level dirs, wt/<n> checkouts carrying .git +
+    // AGENTS.md + .agents/rules, generated dirs the walk prunes, and a
+    // global corpus OUTSIDE the floor.
+
+    #[cfg(test)]
+    fn fixture_rule(
+        name: &str,
+        description: &str,
+        apply_to: Option<&str>,
+        body: impl std::fmt::Display,
+    ) -> String {
+        let apply_line = apply_to
+            .map(|a| format!("applyTo: \"{a}\"\n"))
+            .unwrap_or_default();
+        format!("---\nname: {name}\ndescription: {description}\n{apply_line}---\n{body}\n")
+    }
+
+    #[cfg(test)]
+    fn build_fixture_floor(base: &Path, checkout_count: usize) -> (PathBuf, PathBuf) {
+        let ws = base.join("workspace");
+        // The floor's own root corpus.
+        std::fs::create_dir_all(ws.join(".agents").join("rules")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "FLOOR ROOT AGENTS.md\n").unwrap();
+        std::fs::write(
+            ws.join(".agents").join("rules").join("floor-rule.md"),
+            fixture_rule("floor-rule", "binds on floor work", None, "Floor law body."),
+        )
+        .unwrap();
+        // Plain top-level dirs (walked, hold nothing).
+        for top in ["docs", "notes", "archive"] {
+            std::fs::create_dir_all(ws.join(top).join("nested")).unwrap();
+        }
+        // wt/<n> checkouts: .git (a plain dir — no real git repo, so BOTH
+        // engines resolve the same root set), AGENTS.md, a rules corpus.
+        for i in 0..checkout_count {
+            let repo = ws.join("wt").join(format!("co-{i:02}"));
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::create_dir_all(repo.join(".agents").join("rules")).unwrap();
+            std::fs::write(repo.join("AGENTS.md"), format!("REPO {i} ROOT LAW\n")).unwrap();
+            std::fs::write(
+                repo.join(".agents").join("rules").join("repo-rule.md"),
+                fixture_rule(
+                    "repo-rule",
+                    "binds inside its repo",
+                    Some("*.rs"),
+                    format!("Repo {i} law body."),
+                ),
+            )
+            .unwrap();
+        }
+        // Generated dirs (the prune set): deep, marker-free.
+        for generated in ["node_modules", "target", ".venv"] {
+            for i in 0..12 {
+                std::fs::create_dir_all(ws.join(generated).join(format!("pkg-{i}")).join("deep"))
+                    .unwrap();
+            }
+        }
+        // The global corpus (absolute, outside the floor).
+        let global = base.join("global-rules");
+        std::fs::create_dir_all(&global).unwrap();
+        for i in 0..4 {
+            std::fs::write(
+                global.join(format!("global-rule-{i}.md")),
+                fixture_rule(
+                    &format!("global-rule-{i}"),
+                    "binds everywhere",
+                    None,
+                    format!("Global law {i}."),
+                ),
+            )
+            .unwrap();
+        }
+        (ws, global)
+    }
+
+    #[cfg(test)]
+    fn fixture_config(global_dir: &Path, snapshot_enabled: bool) -> RulesHookConfig {
+        RulesHookConfig {
+            enabled: true,
+            global_dir: global_dir.to_string_lossy().into_owned(),
+            workspace_dir: ".agents/rules".to_string(),
+            repo_discovery: true,
+            repo_roots_max: 8,
+            manifest_budget: 7500,
+            attach_budget: 8000,
+            snapshot_enabled,
+            ..RulesHookConfig::default()
+        }
+    }
+
+    /// The equivalence contract: on the prod-shaped fixture corpus, the
+    /// snapshot engine's rendered block is BYTE-IDENTICAL to the V45
+    /// fallback engine's — same roots set, same manifest/attach/AGENTS.md
+    /// sections, same counts.
+    #[tokio::test]
+    async fn snapshot_block_is_byte_identical_to_the_fallback_engine_on_a_fixture_corpus() {
+        let _state_lock = crate::hooks::builtin::rules_snapshot::SNAPSHOT_TEST_LOCK
+            .lock()
+            .await;
+        let dir = std::env::temp_dir().join(format!("zc-snapshot-equiv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, global) = build_fixture_floor(&dir, 6);
+
+        // The fallback engine first (it must not need the snapshot state):
+        // two builds, so the once-per-session delivery shape (body then
+        // pointer) is compared per build.
+        let fallback_blocks = {
+            let hook = RulesHook::new(fixture_config(&global, false));
+            let mut blocks = Vec::new();
+            for turn in ["turn-1", "turn-2"] {
+                let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-equiv", turn);
+                blocks.push(
+                    match hook
+                        .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+                        .await
+                    {
+                        HookResult::Continue(p) => p,
+                        HookResult::Cancel(_) => panic!("must continue"),
+                    },
+                );
+            }
+            blocks
+        };
+
+        // The snapshot engine on the SAME fixture (fresh registry so the
+        // once-per-session deliveries replay identically): same two builds.
+        {
+            let mut guard = registry_inner().lock().unwrap_or_else(|p| p.into_inner());
+            *guard = None;
+        }
+        let hook = RulesHook::new(fixture_config(&global, true));
+        let mut snapshot_blocks = Vec::new();
+        for turn in ["turn-1", "turn-2"] {
+            let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-equiv", turn);
+            snapshot_blocks.push(
+                match hook
+                    .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+                    .await
+                {
+                    HookResult::Continue(p) => p,
+                    HookResult::Cancel(_) => panic!("must continue"),
+                },
+            );
+        }
+
+        assert_eq!(
+            snapshot_blocks[0], fallback_blocks[0],
+            "the snapshot's first build must be byte-identical to the fallback engine's"
+        );
+        assert_eq!(
+            snapshot_blocks[1], fallback_blocks[1],
+            "the snapshot's second build (the once-per-session pointers) must be \
+             byte-identical to the fallback engine's"
+        );
+
+        // And the THIRD snapshot build is the memo HIT path: same key
+        // (nothing new delivered, no events), same bytes.
+        let ctx3 = PromptBuildHookContext::new("director", ws.clone(), "sess-equiv", "turn-3");
+        let third = match hook
+            .before_prompt_build_with_context(&ctx3, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(p) => p,
+            HookResult::Cancel(_) => panic!("must continue"),
+        };
+        assert_eq!(
+            third, snapshot_blocks[1],
+            "the memo hit serves the same bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The hit-path syscall assertion: after the cold build, a turn whose
+    /// key is unchanged makes ZERO filesystem calls through the snapshot
+    /// module's instrumented wrappers (stats, reads, readdirs, spawns).
+    #[tokio::test]
+    async fn snapshot_hit_path_makes_no_filesystem_calls() {
+        let _state_lock = crate::hooks::builtin::rules_snapshot::SNAPSHOT_TEST_LOCK
+            .lock()
+            .await;
+        let dir = std::env::temp_dir().join(format!("zc-snapshot-hit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, global) = build_fixture_floor(&dir, 4);
+
+        let hook = RulesHook::new(fixture_config(&global, true));
+        let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-hit", "turn-1");
+        let first = match hook
+            .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(p) => p,
+            HookResult::Cancel(_) => panic!("must continue"),
+        };
+
+        // Build 2 rebuilds (the once-per-session deliveries bumped the
+        // epoch) and delivers nothing new; build 3's key equals build 2's —
+        // THE hit path: same revision, session shape, workspace, no new
+        // deliveries, no events.
+        let ctx2 = PromptBuildHookContext::new("director", ws.clone(), "sess-hit", "turn-2");
+        let second = match hook
+            .before_prompt_build_with_context(&ctx2, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(p) => p,
+            HookResult::Cancel(_) => panic!("must continue"),
+        };
+        let before = crate::hooks::builtin::rules_snapshot::io_probe_snapshot_totals();
+        let ctx3 = PromptBuildHookContext::new("director", ws.clone(), "sess-hit", "turn-3");
+        let third = match hook
+            .before_prompt_build_with_context(&ctx3, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(p) => p,
+            HookResult::Cancel(_) => panic!("must continue"),
+        };
+        let after = crate::hooks::builtin::rules_snapshot::io_probe_snapshot_totals();
+
+        assert_eq!(third, second, "the hit serves the same bytes");
+        assert_eq!(
+            after, before,
+            "the hit path must make ZERO filesystem calls (stats/reads/readdirs/spawns); \
+             got delta {before:?} -> {after:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Event-driven freshness: a rule file created/edited/removed between
+    /// turns changes the next build's block (the event latency replaces
+    /// the V45 per-turn re-listing).
+    #[tokio::test]
+    async fn snapshot_events_update_the_served_block() {
+        let _state_lock = crate::hooks::builtin::rules_snapshot::SNAPSHOT_TEST_LOCK
+            .lock()
+            .await;
+        // A FRESH snapshot state: the watch-registration burst this test
+        // exercises must be the one its own fixture produces (a shared
+        // state would carry the earlier fixtures' dirs into the burst —
+        // more FSEvents stream restarts, and the backend's event loss
+        // grows with the churn).
+        crate::hooks::builtin::rules_snapshot::snapshot_state_reset();
+        let dir = std::env::temp_dir().join(format!("zc-snapshot-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, global) = build_fixture_floor(&dir, 2);
+
+        let hook = RulesHook::new(fixture_config(&global, true));
+        let st = crate::hooks::builtin::rules_snapshot::snapshot_state();
+        // An in-play path up front: rules with `applyTo: *.md` attach their
+        // bodies, so the assertions below can read BODY freshness (a
+        // manifest-only rule's body never appears in the block — the V45
+        // design this engine keeps).
+        {
+            let mut guard = registry_inner().lock().unwrap_or_else(|p| p.into_inner());
+            *guard = None;
+        }
+        record_in_play_path("director", "sess-ev", "notes/x.md", 50);
+        let hook_ref = &hook;
+        let ws_ref = &ws;
+        // Each build RE-RECORDS its in-play paths: the registry is
+        // process-global and concurrent non-snapshot tests reset it (the
+        // documented registry flake class); a lost in-play set would turn
+        // the attach assertions into index assertions nondeterministically.
+        // ONLY the base path is re-recorded — the nested section's y.md is
+        // a NEW in-play path recorded once before its build, emulating the
+        // real tool event that grows the set and busts the memo key.
+        let build = |session: &str| {
+            record_in_play_path("director", "sess-ev", "notes/x.md", 50);
+            let ctx = PromptBuildHookContext::new("director", ws_ref.clone(), session, "turn-x");
+            async move {
+                match hook_ref
+                    .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+                    .await
+                {
+                    HookResult::Continue(p) => p,
+                    HookResult::Cancel(_) => panic!("must continue"),
+                }
+            }
+        };
+
+        let base = build("sess-ev").await;
+        assert!(
+            base.contains("repo-rule"),
+            "the fixture's repo rule is served"
+        );
+
+        // CREATE a rule in the floor corpus: the next build lists it.
+        let revision_before = st.revision();
+        std::fs::write(
+            ws.join(".agents").join("rules").join("fresh-rule.md"),
+            fixture_rule("fresh-rule", "binds on fresh work", None, "Fresh law body."),
+        )
+        .unwrap();
+        // The settle before the first mutation: writes that land INSIDE the
+        // watch-registration window (FSEvents restarts its stream on every
+        // watch() call and loses events that fire during a restart — probed
+        // 2026-12-21) are healed by the TTL backstop in production; the
+        // test settles past the window so it pins the EVENT path, not the
+        // registration race.
+        // The FIRST mutation after the registration burst: macOS FSEvents
+        // can drop events inside/after the registration churn window
+        // (variable, up to ~10s; probed 2026-12-21). The retry-once shape
+        // below tolerates that backend gap while still pinning the EVENT
+        // path: on Linux (the deploy surface, inotify) every first delivery
+        // lands and the retry is never taken.
+        assert!(
+            mutate_until_revision_moves(&st, || {
+                std::fs::write(
+                    ws.join(".agents").join("rules").join("fresh-rule.md"),
+                    fixture_rule(
+                        "fresh-rule",
+                        "binds on fresh work",
+                        Some("*.md"),
+                        "Fresh law body.",
+                    ),
+                )
+                .unwrap();
+            }),
+            "the create event must bump the revision"
+        );
+        let with_new = build("sess-ev").await;
+        assert!(
+            with_new.contains("fresh-rule") && with_new.contains("Fresh law body."),
+            "a created rule file is served (manifest + attached body) on the next build"
+        );
+
+        // EDIT the rule's body: the next build serves the new body.
+        let revision_before = st.revision();
+        assert!(
+            mutate_until_revision_moves(&st, || {
+                std::thread::sleep(std::time::Duration::from_millis(1100)); // mtime resolution
+                std::fs::write(
+                    ws.join(".agents").join("rules").join("fresh-rule.md"),
+                    fixture_rule(
+                        "fresh-rule",
+                        "binds on fresh work",
+                        Some("*.md"),
+                        "EDITED law body.",
+                    ),
+                )
+                .unwrap();
+            }),
+            "the edit event must bump the revision"
+        );
+        let with_edit = build("sess-ev").await;
+        assert!(
+            with_edit.contains("EDITED law body."),
+            "an edited rule's new body is served on the next build"
+        );
+        assert!(
+            !with_edit.contains("Fresh law body."),
+            "the old body is gone"
+        );
+
+        // REMOVE the rule (inotify delivers the removal; on macOS FSEvents
+        // may not — the removal is healed by the TTL backstop there).
+        #[cfg(target_os = "linux")]
+        {
+            let revision_before = st.revision();
+            assert!(
+                mutate_until_revision_moves(&st, || {
+                    std::fs::remove_file(ws.join(".agents").join("rules").join("fresh-rule.md"))
+                        .unwrap();
+                }),
+                "the remove event must bump the revision"
+            );
+            let after_remove = build("sess-ev").await;
+            assert!(
+                !after_remove.contains("fresh-rule"),
+                "a removed rule leaves the served block"
+            );
+        }
+
+        // An AGENTS.md body edit is picked up too (the watched parent dir).
+        // A NESTED AGENTS.md body (the V45 on-demand contract): its
+        // discovery is IN-PLAY-driven — the block picks it up on the rebuild
+        // that follows the session's next tool event (the memo key carries
+        // the in-play set), and from then on its parent dir is watched, so
+        // body edits fire. The workspace ROOT AGENTS.md is the engine
+        // bootstrap file — the V45 design never re-lists it.
+        std::fs::create_dir_all(ws.join("notes")).unwrap();
+        std::fs::write(ws.join("notes").join("AGENTS.md"), "NOTES LAW v1\n").unwrap();
+        // The session's next tool event: a new in-play path under notes/.
+        record_in_play_path("director", "sess-ev", "notes/y.md", 50);
+        let with_nested = build("sess-ev").await;
+        // The parity oracle: what does the V45 FALLBACK engine serve for the
+        // SAME fixture and the SAME in-play set? The snapshot must match it
+        // (attach or index — whatever the V45 semantics say).
+        let fallback_nested = {
+            let fb_hook = RulesHook::new(fixture_config(&global, false));
+            let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-ev", "turn-fb");
+            match fb_hook
+                .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+                .await
+            {
+                HookResult::Continue(p) => p,
+                HookResult::Cancel(_) => panic!("must continue"),
+            }
+        };
+        assert_eq!(
+            with_nested.contains("NOTES LAW v1"),
+            fallback_nested.contains("NOTES LAW v1"),
+            "the nested attach decision must match the V45 engine (snapshot={} fallback={}); \
+             snapshot-index={:?} fallback-index={:?}",
+            with_nested.contains("NOTES LAW v1"),
+            fallback_nested.contains("NOTES LAW v1"),
+            with_nested
+                .split("## AGENTS.md index")
+                .nth(1)
+                .map(|s| s.chars().take(300).collect::<String>()),
+            fallback_nested
+                .split("## AGENTS.md index")
+                .nth(1)
+                .map(|s| s.chars().take(300).collect::<String>()),
+        );
+        let revision_before = st.revision();
+        assert!(
+            mutate_until_revision_moves(&st, || {
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                std::fs::write(ws.join("notes").join("AGENTS.md"), "NOTES LAW v2 EDITED\n")
+                    .unwrap();
+            }),
+            "the nested AGENTS.md edit event must bump the revision"
+        );
+        let mut with_edited = build("sess-ev").await;
+        // The attach decision reads the process-global in-play registry,
+        // which concurrent non-snapshot tests reset (the documented flake
+        // class): if the body is missing, re-record and rebuild ONCE before
+        // failing — the state itself is already correct (the catalog holds
+        // the edited body).
+        if !with_edited.contains("NOTES LAW v2 EDITED") {
+            record_in_play_path("director", "sess-ev", "notes/y.md", 50);
+            with_edited = build("sess-ev").await;
+        }
+        assert!(
+            with_edited.contains("NOTES LAW v2 EDITED"),
+            "an edited nested AGENTS.md body is served on the next build; rev={} has-v1={} has-v2={}",
+            st.revision(),
+            with_edited.contains("NOTES LAW v1"),
+            with_edited.contains("NOTES LAW v2"),
+        );
+        assert!(
+            !with_edited.contains("NOTES LAW v1\n"),
+            "the stale body is gone"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mutate the fixture, then wait for the snapshot revision to move.
+    /// On the FSEvents backend the first event after a registration burst
+    /// can be lost (see the events test's comment); the mutation is retried
+    /// ONCE after a settle so the test pins the EVENT path rather than the
+    /// backend's registration window. On inotify the retry never fires.
+    #[cfg(test)]
+    fn mutate_until_revision_moves(
+        st: &std::sync::Arc<crate::hooks::builtin::rules_snapshot::RulesSnapshotState>,
+        mutate: impl Fn(),
+    ) -> bool {
+        let before = st.revision();
+        mutate();
+        if wait_for_snapshot_revision(st, before, std::time::Duration::from_secs(4)) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let before = st.revision();
+        mutate();
+        wait_for_snapshot_revision(st, before, std::time::Duration::from_secs(6))
+    }
+
+    #[cfg(test)]
+    fn wait_for_snapshot_revision(
+        st: &std::sync::Arc<crate::hooks::builtin::rules_snapshot::RulesSnapshotState>,
+        before: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if st.revision() > before {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        st.revision() > before
+    }
+
+    /// The backstop: a watcher that cannot start degrades the hook to the
+    /// V45 engine (byte-identical behavior, the documented graceful path).
+    #[tokio::test]
+    async fn snapshot_fallback_mode_serves_the_v45_engine() {
+        let _state_lock = crate::hooks::builtin::rules_snapshot::SNAPSHOT_TEST_LOCK
+            .lock()
+            .await;
+        let dir = std::env::temp_dir().join(format!("zc-snapshot-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, global) = build_fixture_floor(&dir, 2);
+
+        crate::hooks::builtin::rules_snapshot::snapshot_state_force_fallback_for_test();
+        let hook = RulesHook::new(fixture_config(&global, true));
+        let ctx = PromptBuildHookContext::new("director", ws.clone(), "sess-fb", "turn-1");
+        let block = match hook
+            .before_prompt_build_with_context(&ctx, "SYSTEM".to_string())
+            .await
+        {
+            HookResult::Continue(p) => p,
+            HookResult::Cancel(_) => panic!("must continue"),
+        };
+        // The V45 engine serves the same fixture (this is its shape).
+        assert!(
+            block.contains("repo-rule"),
+            "the fallback serves the corpus"
+        );
+        assert!(
+            block.contains("REPO 0 ROOT LAW"),
+            "the fallback serves the AGENTS.md body"
+        );
+        // And NO memo counters moved (the fallback never memoizes).
+        let (hits, _misses) = {
+            let st = crate::hooks::builtin::rules_snapshot::snapshot_state();
+            st.memo_stats()
+        };
+        assert_eq!(hits, 0, "the fallback path never consults the render memo");
+
+        crate::hooks::builtin::rules_snapshot::snapshot_state_reset();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
