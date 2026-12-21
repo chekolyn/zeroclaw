@@ -1545,7 +1545,17 @@ mod tests {
             !rules_events.is_empty(),
             "the daemon-path turn must emit a `hook: rules` event"
         );
-        let attrs = rules_events[0]
+        // The INFO row (the budget assertions below) carries manifest_truncated;
+        // the rules.hook WARN row does not — select by shape.
+        let info_row = rules_events
+            .iter()
+            .find(|v| {
+                v.get("attributes")
+                    .and_then(|a| a.get("manifest_truncated"))
+                    .is_some()
+            })
+            .expect("the turn must emit the INFO rules row with manifest_truncated");
+        let attrs = info_row
             .get("attributes")
             .expect("rules event carries attributes");
         assert!(
@@ -1556,6 +1566,23 @@ mod tests {
             attrs.get("manifest_truncated"),
             Some(&serde_json::Value::Bool(false)),
             "the small manifest must not be truncated; got: {attrs}"
+        );
+        // The rules hook's prod-visible WARN row (rules.hook): the
+        // non-verbose fmt floor is warn, so the per-turn row the after-proof
+        // reads must be present with the discovery fields.
+        let warn_row = rules_events
+            .iter()
+            .find(|v| {
+                v.get("message").and_then(|m| m.as_str()) == Some("rules.hook")
+                    && v.get("attributes")
+                        .and_then(|a| a.get("discovery_wait_ms"))
+                        .is_some()
+            })
+            .expect("the turn must emit the rules.hook WARN row with discovery fields");
+        assert!(
+            warn_row["attributes"]["discovery_walk_ms"].is_u64()
+                && warn_row["attributes"]["duration_ms"].is_u64(),
+            "the rules.hook WARN row carries the timings; got: {warn_row}"
         );
     }
 

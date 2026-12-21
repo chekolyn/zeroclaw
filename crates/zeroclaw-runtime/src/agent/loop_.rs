@@ -981,6 +981,7 @@ pub(crate) async fn apply_prompt_build_hooks_with_context(
     workspace: &std::path::Path,
     session_id: Option<&str>,
     turn_id: &str,
+    observer: Option<std::sync::Arc<dyn Observer>>,
     prompt: String,
 ) -> String {
     ::zeroclaw_log::record!(
@@ -1003,6 +1004,12 @@ pub(crate) async fn apply_prompt_build_hooks_with_context(
         session_id.unwrap_or_default(),
         turn_id,
     );
+    // The turn's observer rides the context so a telemetry-emitting hook —
+    // the rules builtin — reports into THIS turn's trace.
+    let context = match observer {
+        Some(observer) => context.with_observer(observer),
+        None => context,
+    };
     let original = prompt.clone();
     match hooks
         .run_before_prompt_build_with_context(&context, prompt)
@@ -1068,6 +1075,7 @@ pub(crate) async fn build_turn_system_prompt(
     workspace: &std::path::Path,
     session_id: Option<&str>,
     turn_id: &str,
+    observer: Option<std::sync::Arc<dyn Observer>>,
     agent_workspace: &std::path::Path,
     model_name: &str,
     tool_descs: &[(&str, &str)],
@@ -1118,6 +1126,7 @@ pub(crate) async fn build_turn_system_prompt(
             workspace,
             session_id,
             turn_id,
+            observer,
             prompt,
         )
         .await,
@@ -2463,6 +2472,7 @@ async fn run_inner(
             &agent_workspace,
             memory_session_id.as_deref(),
             &turn_id,
+            Some(std::sync::Arc::clone(&observer)),
             &agent_workspace,
             &model_name,
             &tool_descs,
@@ -2559,6 +2569,7 @@ async fn run_inner(
                 &agent_workspace,
                 memory_session_id.as_deref(),
                 &turn_id,
+                Some(std::sync::Arc::clone(&observer)),
                 &agent_workspace,
                 &model_name,
                 &tool_descs,
@@ -2706,6 +2717,7 @@ async fn run_inner(
                         &agent_workspace,
                         memory_session_id.as_deref(),
                         &turn_id,
+                        Some(std::sync::Arc::clone(&observer)),
                         &agent_workspace,
                         &model_name,
                         &tool_descs,
@@ -3378,6 +3390,7 @@ async fn run_inner(
                             &agent_workspace,
                             memory_session_id.as_deref(),
                             &turn_id,
+                            Some(std::sync::Arc::clone(&observer)),
                             &agent_workspace,
                             &model_name,
                             &tool_descs,
@@ -4648,6 +4661,7 @@ async fn process_message_inner(
             &agent_workspace,
             session_id,
             &turn_id,
+            Some(std::sync::Arc::clone(&observer)),
             system_prompt,
         )
         .await;
@@ -21709,6 +21723,7 @@ Let me check the result."#;
             &workspace,
             Some("sess-1"),
             "turn-7",
+            None,
             "ASSEMBLED SYSTEM PROMPT".to_string(),
         )
         .await;
@@ -21738,6 +21753,7 @@ Let me check the result."#;
             std::path::Path::new("/tmp/ws"),
             None,
             "turn-1",
+            None,
             "PLAIN PROMPT".to_string(),
         )
         .await;

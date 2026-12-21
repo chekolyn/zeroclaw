@@ -16,12 +16,33 @@ use crate::tool::ToolResult;
 /// [`ToolCallHookContext`] exposes only an opaque `invocation_id` shaped
 /// `turn_id:iteration:call_index`; correlating a tool event back to the turn's
 /// prompt build requires the same `turn_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The optional `observer` is the TURN's observer handle, attached by the
+/// prompt-build turn paths that have one (the same handle the agent loop
+/// records its lifecycle events on), so a telemetry-emitting hook — the
+/// rules builtin, today — reports into the turn's own trace instead of a
+/// detached one. Absent everywhere else; hooks must treat it as advisory.
+#[derive(Clone)]
 pub struct PromptBuildHookContext {
     alias: String,
     workspace: PathBuf,
     session_id: String,
     turn_id: String,
+    observer: Option<std::sync::Arc<dyn crate::observability_traits::Observer>>,
+}
+
+impl std::fmt::Debug for PromptBuildHookContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The observer handle is never rendered: it is a telemetry sink, not
+        // context state.
+        f.debug_struct("PromptBuildHookContext")
+            .field("alias", &self.alias)
+            .field("workspace", &self.workspace)
+            .field("session_id", &self.session_id)
+            .field("turn_id", &self.turn_id)
+            .field("observer", &self.observer.is_some())
+            .finish()
+    }
 }
 
 impl PromptBuildHookContext {
@@ -41,7 +62,23 @@ impl PromptBuildHookContext {
             workspace: workspace.into(),
             session_id: session_id.into(),
             turn_id: turn_id.into(),
+            observer: None,
         }
+    }
+
+    /// Attach the turn's observer handle (builder-style; the context is
+    /// otherwise built by [`Self::new`]).
+    pub fn with_observer(
+        mut self,
+        observer: std::sync::Arc<dyn crate::observability_traits::Observer>,
+    ) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// The turn's observer handle, when the build site provided one.
+    pub fn observer(&self) -> Option<&std::sync::Arc<dyn crate::observability_traits::Observer>> {
+        self.observer.as_ref()
     }
 
     /// The effective agent alias this prompt is being built for.

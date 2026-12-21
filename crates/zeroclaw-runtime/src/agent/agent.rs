@@ -4016,7 +4016,8 @@ impl Agent {
             self.agent_workspace_dir.clone(),
             self.memory_session_id.clone().unwrap_or_default(),
             turn_id.to_string(),
-        );
+        )
+        .with_observer(std::sync::Arc::clone(&self.observer));
         let Some(ConversationMessage::Chat(first)) = self.history.first_mut() else {
             return Ok(());
         };

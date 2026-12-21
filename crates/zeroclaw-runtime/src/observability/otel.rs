@@ -68,6 +68,9 @@ pub struct OtelObserver {
     memory_audit_count: Counter<u64>,
     rag_retrieve_count: Counter<u64>,
     rag_retrieve_duration: Histogram<f64>,
+    rules_discovery_walk_count: Counter<u64>,
+    rules_discovery_duration: Histogram<f64>,
+    rules_discovery_wait_duration: Histogram<f64>,
     session_queue_timeouts: Counter<u64>,
     session_queue_full: Counter<u64>,
     steering_refusals: Counter<u64>,
@@ -353,6 +356,25 @@ impl OtelObserver {
             .with_unit("s")
             .build();
 
+        let rules_discovery_walk_count = meter
+            .u64_counter("zeroclaw.rules.discovery.walk.count")
+            .with_description("Total rules-hook discovery floor walks")
+            .build();
+
+        let rules_discovery_duration = meter
+            .f64_histogram("zeroclaw.rules.discovery.duration")
+            .with_description("Rules-hook discovery walk duration in seconds")
+            .with_unit("s")
+            .build();
+
+        let rules_discovery_wait_duration = meter
+            .f64_histogram("zeroclaw.rules.discovery.wait_duration")
+            .with_description(
+                "Time rules-hook discovery reads spent blocked (state lock + walk wait) in seconds",
+            )
+            .with_unit("s")
+            .build();
+
         let session_queue_timeouts = meter
             .u64_counter("zeroclaw.session_queue.timeouts")
             .with_description("Session-queue turn waits that timed out")
@@ -400,6 +422,9 @@ impl OtelObserver {
             memory_audit_count,
             rag_retrieve_count,
             rag_retrieve_duration,
+            rules_discovery_walk_count,
+            rules_discovery_duration,
+            rules_discovery_wait_duration,
             session_queue_timeouts,
             session_queue_full,
             steering_refusals,
@@ -656,6 +681,120 @@ impl Observer for OtelObserver {
 
                 self.rag_retrieve_count.add(1, &[]);
                 self.rag_retrieve_duration.record(secs, &[]);
+            }
+            ObserverEvent::RulesHook {
+                alias,
+                turn_id,
+                duration,
+                injected_chars,
+                manifest_count,
+                attached_count,
+                discovery_cache_hit,
+                discovery_walked,
+                discovery_walk_ms,
+                discovery_wait_ms,
+                discovery_stale_served,
+            } => {
+                // The rules hook's own span, a child of the turn's
+                // gen_ai.agent.invoke (the same nesting memory.store/recall
+                // get) — the rules leg of the prompt build stops being a dark
+                // gap in the trace.
+                let start_time = SystemTime::now()
+                    .checked_sub(*duration)
+                    .unwrap_or(SystemTime::now());
+                let span_attrs = vec![
+                    KeyValue::new("hook", "rules"),
+                    KeyValue::new("alias", alias.clone()),
+                    KeyValue::new("zeroclaw.turn_id", turn_id.clone().unwrap_or_default()),
+                    KeyValue::new(
+                        "duration_ms",
+                        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX) as i64,
+                    ),
+                    KeyValue::new("injected_chars", *injected_chars as i64),
+                    KeyValue::new("manifest_count", *manifest_count as i64),
+                    KeyValue::new("attached_count", *attached_count as i64),
+                    KeyValue::new("discovery_cache_hit", *discovery_cache_hit),
+                    KeyValue::new("discovery_walked", *discovery_walked),
+                    KeyValue::new("discovery_walk_ms", *discovery_walk_ms as i64),
+                    KeyValue::new("discovery_wait_ms", *discovery_wait_ms as i64),
+                    KeyValue::new("discovery_stale_served", *discovery_stale_served),
+                ];
+                let parent_cx = self.parent_cx_for(turn_id.as_deref());
+                let mut span = tracer.build_with_context(
+                    opentelemetry::trace::SpanBuilder::from_name("rules.hook")
+                        .with_kind(SpanKind::Internal)
+                        .with_start_time(start_time)
+                        .with_attributes(span_attrs),
+                    &parent_cx,
+                );
+                span.set_status(Status::Ok);
+                span.end();
+            }
+            ObserverEvent::RulesDiscovery {
+                floor,
+                turn_id,
+                background,
+                cache_hit,
+                walked,
+                joined,
+                walk_ms,
+                wait_ms,
+                roots,
+                agents_md,
+                stale_served,
+            } => {
+                // One discovery read: on the stat-only hit path AND on a
+                // walk, so the lock-wait time is recorded explicitly on every
+                // shape of read. A background refresh walk (no turn of its
+                // own) is a root span; a turn-path read nests under the turn.
+                let total_ms = walk_ms.saturating_add(*wait_ms);
+                let start_time = SystemTime::now()
+                    .checked_sub(std::time::Duration::from_millis(*total_ms))
+                    .unwrap_or(SystemTime::now());
+                let span_attrs = vec![
+                    KeyValue::new("rules.floor", floor.clone()),
+                    KeyValue::new("zeroclaw.turn_id", turn_id.clone().unwrap_or_default()),
+                    KeyValue::new("background", *background),
+                    KeyValue::new("cache_hit", *cache_hit),
+                    KeyValue::new("walked", *walked),
+                    KeyValue::new("joined", *joined),
+                    KeyValue::new("walk_ms", *walk_ms as i64),
+                    KeyValue::new("wait_ms", *wait_ms as i64),
+                    KeyValue::new("roots", *roots as i64),
+                    KeyValue::new("agents_md", *agents_md as i64),
+                    KeyValue::new("stale_served", *stale_served),
+                ];
+                let parent_cx = if *background {
+                    // No turn context exists on the walk thread: a root span.
+                    Context::current()
+                } else {
+                    self.parent_cx_for(turn_id.as_deref())
+                };
+                let mut span = tracer.build_with_context(
+                    opentelemetry::trace::SpanBuilder::from_name("rules.discovery")
+                        .with_kind(SpanKind::Internal)
+                        .with_start_time(start_time)
+                        .with_attributes(span_attrs),
+                    &parent_cx,
+                );
+                span.set_status(Status::Ok);
+                span.end();
+
+                // Metrics. The walk counter/duration counts each walk exactly
+                // once — on the event of the thread that RAN it (a turn-side
+                // read that merely joined a walk sets `joined`). The
+                // wait-duration histogram records every turn-path read: the
+                // blocked time is the quantity the pre-fix turn path hid.
+                let metric_attrs = [KeyValue::new("background", *background)];
+                if *walked && !*joined {
+                    self.rules_discovery_walk_count.add(1, &metric_attrs);
+                    self.rules_discovery_duration
+                        .record(*walk_ms as f64 / 1_000.0, &metric_attrs);
+                }
+                if !*background {
+                    self.rules_discovery_wait_duration
+                        .record(*wait_ms as f64 / 1_000.0, &metric_attrs);
+                }
             }
             ObserverEvent::MemoryStore {
                 category,
@@ -1641,6 +1780,45 @@ mod tests {
             channel: None,
             agent_alias: None,
             turn_id: None,
+        });
+        obs.record_event(&ObserverEvent::RulesHook {
+            alias: "smoke-agent".into(),
+            turn_id: Some("turn-smoke-1".into()),
+            duration: Duration::from_millis(12),
+            injected_chars: 2048,
+            manifest_count: 3,
+            attached_count: 1,
+            discovery_cache_hit: false,
+            discovery_walked: true,
+            discovery_walk_ms: 4,
+            discovery_wait_ms: 6,
+            discovery_stale_served: false,
+        });
+        obs.record_event(&ObserverEvent::RulesDiscovery {
+            floor: "/tmp/ws".into(),
+            turn_id: Some("turn-smoke-1".into()),
+            background: false,
+            cache_hit: false,
+            walked: true,
+            joined: true,
+            walk_ms: 4,
+            wait_ms: 6,
+            roots: 2,
+            agents_md: 1,
+            stale_served: false,
+        });
+        obs.record_event(&ObserverEvent::RulesDiscovery {
+            floor: "/tmp/ws".into(),
+            turn_id: None,
+            background: true,
+            cache_hit: false,
+            walked: true,
+            joined: false,
+            walk_ms: 90,
+            wait_ms: 0,
+            roots: 2,
+            agents_md: 1,
+            stale_served: false,
         });
         obs.record_event(&ObserverEvent::LlmRequest {
             parent_agent_alias: None,

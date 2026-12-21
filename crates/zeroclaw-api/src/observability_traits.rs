@@ -253,6 +253,73 @@ pub enum ObserverEvent {
         agent_alias: Option<String>,
         turn_id: Option<String>,
     },
+    /// The rules builtin hook's per-turn prompt-build block completed.
+    ///
+    /// Emitted once per `build_block` on the prompt-build turn paths so the
+    /// rules hook's own cost and its discovery behavior are visible in the
+    /// trace as a child of `gen_ai.agent.invoke` (the same nesting
+    /// `memory.store`/`memory.recall` get). Carries cardinalities and the
+    /// discovery-cache outcome only — never rule content.
+    RulesHook {
+        /// The effective agent alias the prompt was built for.
+        alias: String,
+        /// The turn id the prompt build belongs to (drives parent nesting).
+        turn_id: Option<String>,
+        /// Wall time of the whole rules block build.
+        duration: Duration,
+        /// Characters injected into the system prompt.
+        injected_chars: usize,
+        /// Rules listed in the manifest index.
+        manifest_count: usize,
+        /// Rule bodies attached (applyTo/agents matches).
+        attached_count: usize,
+        /// Every discovery read this build made was a stat-only cache hit.
+        discovery_cache_hit: bool,
+        /// At least one discovery read's result came from a walk.
+        discovery_walked: bool,
+        /// Cumulative walk time across the build's discovery reads (ms).
+        discovery_walk_ms: u64,
+        /// Cumulative time the build's discovery reads spent BLOCKED — on the
+        /// discovery state lock plus waiting on any walk's completion slot
+        /// (the quantity the pre-fix turn path left invisible).
+        discovery_wait_ms: u64,
+        /// At least one read served the stale-while-revalidate snapshot while
+        /// a refresh ran in the background.
+        discovery_stale_served: bool,
+    },
+    /// One discovery read for a workspace floor in the rules hook completed.
+    ///
+    /// Emitted on both the stat-only cache-hit path and a walk so the
+    /// lock-wait time is recorded explicitly on every shape of read. The
+    /// background refresh walk (stale-while-revalidate) emits its own event
+    /// from the walk thread with `turn_id: None` and `background: true` — a
+    /// root span, since it has no turn of its own.
+    RulesDiscovery {
+        /// The floor (canonical workspace root) that was read.
+        floor: String,
+        /// The turn id the read belongs to; `None` on a background walk.
+        turn_id: Option<String>,
+        /// The event was emitted by the walk thread (a spawned walk), not by
+        /// the reading turn path.
+        background: bool,
+        /// The read was a stat-only cache hit (no walk completed for it).
+        cache_hit: bool,
+        /// The read's result came from a walk (run by this read, or joined).
+        walked: bool,
+        /// The read waited on a walk it did not run (a cold-start join).
+        joined: bool,
+        /// The walk's duration when this event's read ran or joined one (ms).
+        walk_ms: u64,
+        /// Time the read spent blocked: acquiring the discovery state lock
+        /// plus waiting on a walk's completion slot (ms).
+        wait_ms: u64,
+        /// Repo roots the read produced.
+        roots: usize,
+        /// AGENTS.md paths the read produced.
+        agents_md: usize,
+        /// The read served the stale-while-revalidate snapshot.
+        stale_served: bool,
+    },
     /// The agent produced a final answer for the current user message.
     TurnComplete,
     /// A message was sent or received through a channel.
