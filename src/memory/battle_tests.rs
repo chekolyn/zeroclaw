@@ -554,6 +554,7 @@ mod tests {
         let _ = audited.list(None, None).await;
         let _ = audited.forget("k1").await;
 
+        audited.flush_audit().await.expect("audit flush");
         assert_eq!(
             audited.audit_count().unwrap(),
             5,
@@ -583,6 +584,7 @@ mod tests {
             .recall_namespaced("ns1", "query", 10, None, None, None)
             .await;
 
+        audited.flush_audit().await.expect("audit flush");
         assert_eq!(audited.audit_count().unwrap(), 2);
     }
 
@@ -605,6 +607,7 @@ mod tests {
         assert_eq!(results.len(), 1);
 
         // 3 operations: store, get, recall
+        audited.flush_audit().await.expect("audit flush");
         assert_eq!(audited.audit_count().unwrap(), 3);
     }
 
@@ -633,6 +636,7 @@ mod tests {
             h.await.unwrap();
         }
 
+        audited.flush_audit().await.expect("audit flush");
         assert_eq!(audited.audit_count().unwrap(), 10);
     }
 
@@ -825,6 +829,7 @@ mod tests {
         assert_eq!(results[0].content, "pipeline data");
 
         // Audit should have logged: 1 store + 1 recall (from pipeline)
+        audited.flush_audit().await.expect("audit flush");
         assert!(audited.audit_count().unwrap() >= 2);
     }
 

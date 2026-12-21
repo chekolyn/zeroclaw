@@ -1471,7 +1471,11 @@ where
         )
     };
     let started = std::time::Instant::now();
-    let mut acquire_fut = std::pin::pin!(state.session_queue.acquire_with(session_key, params));
+    let mut acquire_fut = std::pin::pin!(state.session_queue.acquire_classed_with(
+        session_key,
+        session_queue_class(session_key),
+        params,
+    ));
     let mut ping_interval = ping_interval;
     // The queued-state frame fires once, when the wait outlives the
     // threshold; after that the arm is disabled and the waiter stays silent
@@ -1655,6 +1659,20 @@ async fn session_queue_pending_depth(
         crate::session_queue::SessionQueueError::Timeout { .. } => {
             queue.queue_depth(session_key).await
         }
+    }
+}
+
+/// The admission class for a session key (spec #2984 S4): WS/dashboard
+/// sessions (`gw_` keys, via [`session_key_class`]) are
+/// [`SessionClass::Interactive`] — a viewer's chat turn is admitted ahead
+/// of queued batch work; every other key (the daemon/cron/API turns) is
+/// [`SessionClass::Batch`], the plain FIFO class — the same split the S1
+/// patience profiles used.
+fn session_queue_class(session_key: &str) -> crate::session_queue::SessionClass {
+    if session_key_class(session_key) == "gw" {
+        crate::session_queue::SessionClass::Interactive
+    } else {
+        crate::session_queue::SessionClass::Batch
     }
 }
 
@@ -5145,6 +5163,24 @@ data: {\"type\":\"message_stop\"}\n\n",
         let base = session_queue_params(&config.gateway, "webhook-other");
         assert_eq!(base.max_queue_depth, 5);
         assert_eq!(base.lock_timeout, Duration::from_secs(7));
+    }
+
+    /// The admission-class split (spec #2984 S4) rides the same predicate:
+    /// the WS/dashboard `gw_` keys are Interactive; everything else — the
+    /// daemon/cron/API turns — is Batch.
+    #[test]
+    fn session_queue_class_split_matches_the_patience_split() {
+        use crate::session_queue::SessionClass;
+        assert_eq!(
+            session_queue_class("gw_abc"),
+            SessionClass::Interactive,
+            "WS/dashboard sessions are the interactive class"
+        );
+        assert_eq!(
+            session_queue_class("session-plain"),
+            SessionClass::Batch,
+            "non-gateway keys are the batch class"
+        );
     }
 
     /// The close record is RAII: however the chat handler exits, the row is
