@@ -747,9 +747,12 @@ impl Observer for OtelObserver {
                 // walk, so the lock-wait time is recorded explicitly on every
                 // shape of read. A background refresh walk (no turn of its
                 // own) is a root span; a turn-path read nests under the turn.
-                let total_ms = walk_ms.saturating_add(*wait_ms);
+                // Explicit derefs: `event` is `&ObserverEvent`, so the field
+                // bindings are references — `u64::saturating_add` keeps this
+                // version-proof across the container's rustc.
+                let total_ms = u64::saturating_add(*walk_ms, *wait_ms);
                 let start_time = SystemTime::now()
-                    .checked_sub(std::time::Duration::from_millis(*total_ms))
+                    .checked_sub(std::time::Duration::from_millis(total_ms))
                     .unwrap_or(SystemTime::now());
                 let span_attrs = vec![
                     KeyValue::new("rules.floor", floor.clone()),
