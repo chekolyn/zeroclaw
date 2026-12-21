@@ -284,7 +284,7 @@ ride the checker's reverse-check carve-out, never this map).
 
 lineage: cheknet-patched-v0.9.0 base v0.9.0
 
-reverse-scope: crates/zeroclaw-api, crates/zeroclaw-channels, crates/zeroclaw-config, crates/zeroclaw-gateway, crates/zeroclaw-log, crates/zeroclaw-macros, crates/zeroclaw-memory, crates/zeroclaw-providers, crates/zeroclaw-rpc-proto, crates/zeroclaw-runtime, crates/zeroclaw-tools, crates/zeroclaw-tool-call-parser, Cargo.toml, Cargo.lock, PATCHES.md, docs/book/src/architecture, docs/book/src/sop, docs/book/src/developing, src/main.rs, tests/component, zeroclaw_runtime, .gitignore, rust-toolchain.toml, scripts/check_patches.py
+reverse-scope: crates/zeroclaw-api, crates/zeroclaw-channels, crates/zeroclaw-config, crates/zeroclaw-gateway, crates/zeroclaw-infra, crates/zeroclaw-log, crates/zeroclaw-macros, crates/zeroclaw-memory, crates/zeroclaw-providers, crates/zeroclaw-rpc-proto, crates/zeroclaw-runtime, crates/zeroclaw-tools, crates/zeroclaw-tool-call-parser, web/src/contexts, web/src/lib, web/src/types, Cargo.toml, Cargo.lock, PATCHES.md, docs/book/src/architecture, docs/book/src/sop, docs/book/src/developing, src/main.rs, tests/component, zeroclaw_runtime, .gitignore, rust-toolchain.toml, scripts/check_patches.py
 
 The reverse-scope is the union of every path the class-a/b commits touch
 (`git show --stat` over each) — the ten crate trees plus the additional scoped
