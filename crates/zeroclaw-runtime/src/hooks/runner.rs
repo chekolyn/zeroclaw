@@ -1,5 +1,6 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, future::join_all};
 use serde_json::Value;
@@ -12,6 +13,45 @@ use zeroclaw_api::tool::ToolResult;
 
 use super::traits::{HookHandler, HookResult};
 
+/// The budget one prompt-build handler may hold a turn for. A handler that
+/// blocks longer (a stuck filesystem walk, a wedged plugin) must not hold
+/// the turn past this: the runner stops waiting, logs the WARN row, and the
+/// turn continues with the prompt as it stood before that hook — the same
+/// fail-open shape the hook-panic path has. The budget is deliberately a
+/// named constant, not config: it is a runtime-integrity bound, not an
+/// operator tuning knob (tests drive it through
+/// `prompt_hook_budget_test_override`).
+const PROMPT_HOOK_BUDGET: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+static PROMPT_HOOK_BUDGET_OVERRIDES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Duration>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test seam: give one hook (by name) a different prompt-hook budget. Keyed
+/// by hook name — not process-global — so parallel tests never interfere.
+#[cfg(test)]
+fn prompt_hook_budget_test_override(hook_name: &str, budget: Duration) {
+    PROMPT_HOOK_BUDGET_OVERRIDES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(hook_name.to_string(), budget);
+}
+
+fn prompt_hook_budget_for(hook_name: &str) -> Duration {
+    #[cfg(not(test))]
+    let _ = hook_name;
+    #[cfg(test)]
+    if let Some(budget) = PROMPT_HOOK_BUDGET_OVERRIDES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(hook_name)
+    {
+        return *budget;
+    }
+    PROMPT_HOOK_BUDGET
+}
+
 pub(crate) fn tool_call_hook_context(
     turn_id: &str,
     iteration: usize,
@@ -21,7 +61,7 @@ pub(crate) fn tool_call_hook_context(
 }
 
 pub struct HookRunner {
-    handlers: Vec<Box<dyn HookHandler>>,
+    handlers: Vec<Arc<dyn HookHandler>>,
 }
 
 static LEGACY_TOOL_CALL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +70,38 @@ impl Default for HookRunner {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// One prompt-build handler call, packaged so it can execute off the
+/// async workers: the handler future is built INSIDE the worker thread
+/// from the owned `Arc<dyn HookHandler>`, so nothing borrowed from the
+/// turn path crosses a thread boundary.
+enum PromptHookCall {
+    Plain {
+        prompt: String,
+    },
+    WithContext {
+        context: zeroclaw_api::hook::PromptBuildHookContext,
+        prompt: String,
+    },
+}
+
+/// The outcome of one prompt-build handler executed off the async
+/// workers.
+enum PromptHookOutcome {
+    /// The handler completed; its result (Continue or Cancel) applies.
+    Completed(HookResult<String>),
+    /// The handler panicked (the `catch_unwind` branch: the same
+    /// fail-open shape the runner always had).
+    Panicked,
+    /// The handler could not be executed at all (the nested runtime could
+    /// not be built, or the blocking task was lost before completing):
+    /// logged with its own cause, not reported as a panic.
+    ExecutionLost(&'static str),
+    /// The handler exceeded the prompt-hook budget. Its blocking thread
+    /// keeps running (blocking work cannot be interrupted); its result
+    /// is discarded and the turn continues with the prompt as it stood.
+    TimedOut(Duration),
 }
 
 impl HookRunner {
@@ -123,9 +195,138 @@ impl HookRunner {
 
     /// Register a handler and re-sort by descending priority.
     pub fn register(&mut self, handler: Box<dyn HookHandler>) {
-        self.handlers.push(handler);
+        self.handlers.push(Arc::from(handler));
         self.handlers
             .sort_by_key(|h| std::cmp::Reverse(h.priority()));
+    }
+
+    // ---------------------------------------------------------------
+    // Prompt-build dispatch (bounded, off the async workers)
+    // ---------------------------------------------------------------
+
+    /// Run ONE prompt-build handler so that a blocking hook can neither sit
+    /// on (nor park) a tokio worker nor hold the turn past the budget.
+    ///
+    /// The handler future is driven to completion on the blocking pool
+    /// under its own single-threaded runtime: a hook's synchronous blocking
+    /// work (the v43/v44 stall class — a process-global lock held across a
+    /// whole-workspace walk) executes on a blocking-pool thread, never on a
+    /// worker, so concurrent turns and independent lightweight tasks (the
+    /// health handler) keep answering. `tokio::time::timeout` bounds the
+    /// TURN's wait: past the budget the turn proceeds fail-open.
+    ///
+    /// Handlers that `tokio::spawn` detached work from inside a hook must
+    /// hold their own runtime handle: `Handle::current()` inside the hook
+    /// is the NESTED runtime, and it is dropped when the hook returns —
+    /// dropping any task it still hosts, silently. A handler that fires
+    /// and forgets must spawn onto a handle it owns.
+    async fn run_prompt_hook_bounded(
+        handler: Arc<dyn HookHandler>,
+        call: PromptHookCall,
+    ) -> PromptHookOutcome {
+        let hook_name = handler.name().to_string();
+        let budget = prompt_hook_budget_for(&hook_name);
+        let started = Instant::now();
+        let joined = tokio::time::timeout(
+            budget,
+            tokio::task::spawn_blocking(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(runtime) = runtime else {
+                    return PromptHookOutcome::ExecutionLost(
+                        "the hook execution runtime could not be built",
+                    );
+                };
+                let executed = match call {
+                    PromptHookCall::Plain { prompt } => runtime.block_on(
+                        AssertUnwindSafe(handler.before_prompt_build(prompt)).catch_unwind(),
+                    ),
+                    PromptHookCall::WithContext { context, prompt } => runtime.block_on(
+                        AssertUnwindSafe(
+                            handler.before_prompt_build_with_context(&context, prompt),
+                        )
+                        .catch_unwind(),
+                    ),
+                };
+                match executed {
+                    Ok(result) => PromptHookOutcome::Completed(result),
+                    Err(_) => PromptHookOutcome::Panicked,
+                }
+            }),
+        )
+        .await;
+        match joined {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => {
+                PromptHookOutcome::ExecutionLost("the hook execution was lost before it completed")
+            }
+            Err(_elapsed) => PromptHookOutcome::TimedOut(started.elapsed()),
+        }
+    }
+
+    /// Apply one bounded prompt-hook outcome to the turn: adopt the hook's
+    /// prompt, propagate its cancel (short-circuit), or fail open on a
+    /// timeout (WARN row) or a panic (the pre-existing ERROR row). Returns
+    /// `Some(cancel)` when the chain must stop.
+    fn adopt_prompt_hook_outcome(
+        hook_name: &str,
+        outcome: PromptHookOutcome,
+        budget: Duration,
+        prompt: &mut String,
+    ) -> Option<HookResult<String>> {
+        match outcome {
+            PromptHookOutcome::Completed(HookResult::Continue(next)) => {
+                *prompt = next;
+                None
+            }
+            PromptHookOutcome::Completed(HookResult::Cancel(reason)) => {
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(
+                            ::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})
+                        ),
+                    "before_prompt_build cancelled by hook"
+                );
+                Some(HookResult::Cancel(reason))
+            }
+            PromptHookOutcome::TimedOut(elapsed) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "hook": hook_name,
+                            "budget_ms": budget.as_millis() as u64,
+                            "elapsed_ms": elapsed.as_millis() as u64,
+                            "phase": "before_prompt_build",
+                        })),
+                    "before_prompt_build hook exceeded its budget; continuing with the prompt as it stood"
+                );
+                None
+            }
+            PromptHookOutcome::Panicked => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"hook": hook_name})),
+                    "before_prompt_build hook panicked; continuing with previous value"
+                );
+                None
+            }
+            PromptHookOutcome::ExecutionLost(cause) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"hook": hook_name, "cause": cause})),
+                    "before_prompt_build hook could not be executed; continuing with previous value"
+                );
+                None
+            }
+        }
     }
 
     // ---------------------------------------------------------------
@@ -332,24 +533,18 @@ impl HookRunner {
     pub async fn run_before_prompt_build(&self, mut prompt: String) -> HookResult<String> {
         for h in &self.handlers {
             let hook_name = h.name();
-            match AssertUnwindSafe(h.before_prompt_build(prompt.clone()))
-                .catch_unwind()
-                .await
+            let outcome = Self::run_prompt_hook_bounded(
+                Arc::clone(h),
+                PromptHookCall::Plain {
+                    prompt: prompt.clone(),
+                },
+            )
+            .await;
+            let budget = prompt_hook_budget_for(hook_name);
+            if let Some(cancel) =
+                Self::adopt_prompt_hook_outcome(hook_name, outcome, budget, &mut prompt)
             {
-                Ok(HookResult::Continue(p)) => prompt = p,
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "before_prompt_build cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "before_prompt_build hook panicked; continuing with previous value"
-                    );
-                }
+                return cancel;
             }
         }
         HookResult::Continue(prompt)
@@ -362,24 +557,19 @@ impl HookRunner {
     ) -> HookResult<String> {
         for h in &self.handlers {
             let hook_name = h.name();
-            match AssertUnwindSafe(h.before_prompt_build_with_context(context, prompt.clone()))
-                .catch_unwind()
-                .await
+            let outcome = Self::run_prompt_hook_bounded(
+                Arc::clone(h),
+                PromptHookCall::WithContext {
+                    context: context.clone(),
+                    prompt: prompt.clone(),
+                },
+            )
+            .await;
+            let budget = prompt_hook_budget_for(hook_name);
+            if let Some(cancel) =
+                Self::adopt_prompt_hook_outcome(hook_name, outcome, budget, &mut prompt)
             {
-                Ok(HookResult::Continue(p)) => prompt = p,
-                Ok(HookResult::Cancel(reason)) => {
-                    ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hook": hook_name, "reason": reason.to_string()})), "before_prompt_build cancelled by hook");
-                    return HookResult::Cancel(reason);
-                }
-                Err(_) => {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"hook": hook_name})),
-                        "before_prompt_build hook panicked; continuing with previous value"
-                    );
-                }
+                return cancel;
             }
         }
         HookResult::Continue(prompt)
@@ -1701,5 +1891,111 @@ mod tests {
         // Must not panic when no handlers are registered.
         runner.fire_session_start("sess-1", "rpc").await;
         runner.fire_session_end("sess-1", "rpc").await;
+    }
+
+    /// A hook that blocks its execution far past any sane budget: the
+    /// shape the prompt-hook budget exists to bound.
+    struct BudgetBlockingHook {
+        gate: std::sync::Arc<std::sync::Mutex<()>>,
+    }
+
+    #[async_trait]
+    impl HookHandler for BudgetBlockingHook {
+        fn name(&self) -> &str {
+            "budget-blocker"
+        }
+
+        async fn before_prompt_build(&self, prompt: String) -> HookResult<String> {
+            let _guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            std::thread::sleep(Duration::from_secs(5));
+            HookResult::Continue(format!("{prompt}-blocked"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_prompt_hook_times_out_fail_open_and_the_runtime_stays_responsive() {
+        prompt_hook_budget_test_override("budget-blocker", Duration::from_millis(300));
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let mut runner = HookRunner::new();
+        runner.register(Box::new(BudgetBlockingHook {
+            gate: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }));
+
+        // An independent lightweight task must keep answering while the
+        // hook blocks (on its off-worker execution thread, never a worker).
+        let probe = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            42u8
+        });
+
+        let started = std::time::Instant::now();
+        let result = runner.run_before_prompt_build("SYSTEM".to_string()).await;
+        let elapsed = started.elapsed();
+
+        // The turn completes within (budget + slack) and continues
+        // fail-open with the prompt as it stood: the timed-out hook's
+        // modification is discarded.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the turn must not wait past the prompt-hook budget: {elapsed:?}"
+        );
+        match result {
+            HookResult::Continue(prompt) => {
+                assert_eq!(
+                    prompt, "SYSTEM",
+                    "the timed-out hook's modification must be discarded"
+                );
+            }
+            HookResult::Cancel(reason) => {
+                panic!("a timed-out hook must not cancel the turn: {reason}");
+            }
+        }
+
+        // The WARN row fired, carrying the hook name, the budget and the
+        // elapsed milliseconds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut warn_row = None;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| {
+                            m == "before_prompt_build hook exceeded its budget; continuing with the prompt as it stood"
+                        })
+                    {
+                        warn_row = Some(value);
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+        zeroclaw_log::clear_broadcast_hook();
+        let row = warn_row.expect("the timed-out hook must emit its budget WARN row");
+        assert_eq!(
+            row["attributes"]["hook"].as_str(),
+            Some("budget-blocker"),
+            "the WARN row names the hook: {row}"
+        );
+        assert_eq!(row["attributes"]["budget_ms"].as_u64(), Some(300), "{row}");
+        let elapsed_ms = row["attributes"]["elapsed_ms"]
+            .as_u64()
+            .expect("elapsed_ms");
+        assert!(
+            (300..=2000).contains(&elapsed_ms),
+            "the elapsed ms reflects the budget timeout: {row}"
+        );
+
+        // The independent lightweight task answered while the hook was
+        // still blocking its own thread.
+        assert_eq!(probe.await.expect("the probe completes"), 42);
     }
 }

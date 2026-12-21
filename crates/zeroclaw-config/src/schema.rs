@@ -14351,6 +14351,15 @@ pub struct RulesHookConfig {
     /// Last-N modified/attached paths retained per session. Default: `50`.
     #[serde(default = "default_in_play_paths")]
     pub in_play_paths: usize,
+    /// How long a floor's discovery snapshot is trusted before a background
+    /// refresh walk is kicked regardless of marker mtimes (seconds).
+    /// Default: `3600` (one hour). The walk itself is bounded and runs on a
+    /// dedicated thread; marker changes trigger earlier refreshes, so this
+    /// TTL only decides how soon a NEWLY created repo root or `AGENTS.md`
+    /// is discovered. Default keeps the regular background walk off the
+    /// hot path (at 300s it was ~40% of a core on a 3.1M-dir workspace).
+    #[serde(default = "default_discovery_ttl_secs")]
+    pub discovery_ttl_secs: u64,
 }
 
 fn default_workspace_dir() -> String {
@@ -14373,6 +14382,10 @@ fn default_in_play_paths() -> usize {
     50
 }
 
+fn default_discovery_ttl_secs() -> u64 {
+    3600
+}
+
 impl Default for RulesHookConfig {
     fn default() -> Self {
         Self {
@@ -14384,6 +14397,7 @@ impl Default for RulesHookConfig {
             manifest_budget: default_manifest_budget(),
             attach_budget: default_attach_budget(),
             in_play_paths: default_in_play_paths(),
+            discovery_ttl_secs: default_discovery_ttl_secs(),
         }
     }
 }
@@ -56788,6 +56802,11 @@ model_provider = \"ollama.default\"
         assert_eq!(default.manifest_budget, 7500);
         assert_eq!(default.attach_budget, 8000);
         assert_eq!(default.in_play_paths, 50);
+        assert_eq!(
+            default.discovery_ttl_secs, 3600,
+            "the discovery TTL defaults to one hour (the walk is bounded and the \
+             TTL is the structural-change backstop only)"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -56801,6 +56820,7 @@ repo_roots_max = 4
 manifest_budget = 7500
 attach_budget = 8000
 in_play_paths = 50
+discovery_ttl_secs = 1800
 "#;
         let parsed: RulesHookConfig = toml::from_str(toml_str).unwrap();
         assert!(parsed.enabled);
@@ -56808,6 +56828,10 @@ in_play_paths = 50
         assert_eq!(parsed.manifest_budget, 7500);
         assert_eq!(parsed.attach_budget, 8000);
         assert_eq!(parsed.in_play_paths, 50);
+        assert_eq!(
+            parsed.discovery_ttl_secs, 1800,
+            "the discovery TTL knob round-trips from TOML"
+        );
     }
 
     #[::core::prelude::v1::test]

@@ -319,6 +319,12 @@ pub enum ObserverEvent {
         agents_md: usize,
         /// The read served the stale-while-revalidate snapshot.
         stale_served: bool,
+        /// The walk behind this read hit its entry/time budget: the served
+        /// manifest is PARTIAL (the walk budget's hard backstop).
+        walk_truncated: bool,
+        /// Directory entries the producing walk read before it stopped
+        /// (0 when the read was a cache hit or its walk finished whole).
+        visited_entries: u64,
     },
     /// The agent produced a final answer for the current user message.
     TurnComplete,

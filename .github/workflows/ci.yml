@@ -219,6 +219,12 @@ jobs:
       - name: Test docs stable metadata promotion
         run: python3 scripts/docs/promote_stable_test.py
 
+      - name: Test hotpath blocking-lock gate
+        run: bash scripts/ci/hotpath_blocking_lock_gate.test.sh
+
+      - name: Gate hotpath blocking locks in the turn path
+        run: python3 scripts/ci/hotpath_blocking_lock_gate.py
+
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: '.nvmrc'
