@@ -916,6 +916,7 @@ mod tests {
             core.kind,
             Some(MemoryKind::Semantic(SemanticSubtype::Decision))
         );
+        audited.flush_audit().await.expect("audit flush");
         let audited_stores = audited.audit_count().expect("audit trail must be readable");
         assert!(
             audited_stores >= 2,

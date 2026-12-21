@@ -86,7 +86,6 @@ pub mod vector;
 pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
 pub use agent_scoped_markdown::{AgentScopedMarkdownMemory, MarkdownPeer};
 pub use audit::AuditedMemory;
-pub use recall_budget::{BudgetedMemory, DEFAULT_RECALL_SOFT_TIMEOUT};
 #[allow(unused_imports)]
 pub use backend::{
     MemoryBackendKind, MemoryBackendProfile, classify_memory_backend, default_memory_backend_key,
@@ -104,6 +103,7 @@ pub use policy::PolicyEnforcer;
 pub use postgres::PostgresMemory;
 pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
+pub use recall_budget::{BudgetedMemory, DEFAULT_RECALL_SOFT_TIMEOUT};
 pub use rerank::{RerankConfig, RerankStrategy};
 pub use response_cache::ResponseCache;
 #[allow(unused_imports)]
@@ -1801,6 +1801,9 @@ mod tests {
             .await
             .unwrap();
         let _ = mem.recall("value", 5, None, None, None).await.unwrap();
+        // The audit rows now land on the writer thread; the drain pins the
+        // point where they have.
+        mem.flush_audit().await.expect("audit flush");
 
         let audit_db = tmp.path().join("memory").join("audit.db");
         let conn = rusqlite::Connection::open(audit_db).unwrap();
@@ -1849,6 +1852,7 @@ mod tests {
             .expect_err("audit composition must not bypass content scanning");
         assert!(error.to_string().contains("content scan"));
         assert!(mem.get("blocked").await.unwrap().is_none());
+        mem.flush_audit().await.expect("audit flush");
 
         let audit_db = tmp.path().join("memory").join("audit.db");
         let conn = rusqlite::Connection::open(audit_db).unwrap();
@@ -1915,6 +1919,7 @@ mod tests {
             .expect_err("the per-agent audit wrapper must not bypass content scanning");
         assert!(error.to_string().contains("content scan"));
         let _ = mem.recall("agent", 5, None, None, None).await.unwrap();
+        mem.flush_audit().await.expect("audit flush");
 
         let audit_db = cfg.data_dir.join("memory").join("audit.db");
         let conn = rusqlite::Connection::open(audit_db).unwrap();
@@ -2004,6 +2009,7 @@ mod tests {
         mem.store("ghost_key", "dropped", MemoryCategory::Core, None)
             .await
             .unwrap();
+        mem.flush_audit().await.expect("audit flush");
 
         let audit_db = cfg.data_dir.join("memory").join("audit.db");
         let conn = rusqlite::Connection::open(audit_db).unwrap();

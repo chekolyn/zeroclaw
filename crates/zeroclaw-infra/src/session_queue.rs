@@ -1,11 +1,14 @@
 //! Per-session actor queue for serializing concurrent access.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 /// Per-session serialization queue.
@@ -25,15 +28,85 @@ pub struct SessionActorQueue {
     registration_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// The admission class of one acquire (spec #2984 S4). The single permit
+/// per slot is untouched; the class decides only WHO the permit goes to
+/// when waiters are queued: [`SessionClass::Interactive`] waiters are
+/// admitted ahead of [`SessionClass::Batch`] waiters, with the interactive
+/// jump run bounded so a batch waiter is admitted after at most
+/// [`MAX_INTERACTIVE_RUN`] consecutive interactive admissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionClass {
+    /// WS/dashboard sessions (the gateway `gw_` keys): admitted ahead of
+    /// batch work.
+    Interactive,
+    /// Everything else (the daemon/cron/API turns): the plain FIFO class.
+    Batch,
+}
+
+/// The longest run of consecutive interactive admissions a releasing slot
+/// serves before one waiting batch waiter is admitted (the starvation
+/// bound; the spec's "bounded jumps").
+pub const MAX_INTERACTIVE_RUN: u32 = 8;
+
+/// One queued waiter: its admission class, its admitted flag, and the waker
+/// of the future waiting on it. All state transitions happen under the
+/// owning slot's core lock (lock order everywhere: `core` → `state`).
+struct WaitNode {
+    class: SessionClass,
+    state: std::sync::Mutex<WaitState>,
+}
+
+struct WaitState {
+    admitted: bool,
+    waker: Option<Waker>,
+}
+
+impl WaitNode {
+    fn new(class: SessionClass) -> Self {
+        Self {
+            class,
+            state: std::sync::Mutex::new(WaitState {
+                admitted: false,
+                waker: None,
+            }),
+        }
+    }
+}
+
 struct SessionSlot {
-    semaphore: Arc<Semaphore>,
-    last_active: Mutex<Instant>,
+    /// The slot's single permit and its priority waiter list. The
+    /// single-permit invariant (spec #2984 S4: one permit per slot, shared
+    /// by every class) lives here: `permit_free == true` implies `waiters`
+    /// is empty, because a release always hands the permit straight to the
+    /// policy's chosen waiter under this lock.
+    core: std::sync::Mutex<SlotCore>,
+    last_active: std::sync::Mutex<Instant>,
     pending: AtomicUsize,
+}
+
+struct SlotCore {
+    permit_free: bool,
+    waiters: VecDeque<Arc<WaitNode>>,
+    /// Consecutive interactive admissions served since the last batch
+    /// admission. Counted on every interactive admission (not only while a
+    /// batch waits): a batch that arrives during a long interactive streak
+    /// is served at the next release instead of behind eight fresh ones.
+    interactive_run: u32,
+}
+
+impl SlotCore {
+    fn new() -> Self {
+        Self {
+            permit_free: true,
+            waiters: VecDeque::new(),
+            interactive_run: 0,
+        }
+    }
 }
 
 /// RAII guard that releases the session permit on drop.
 pub struct SessionGuard {
-    _permit: OwnedSemaphorePermit,
+    slot: Arc<SessionSlot>,
     _registration: PendingRegistration,
     /// The session this guard admits. Lets admission-aware helpers (e.g.
     /// `SessionStore::insert_admitted`) verify the caller holds the permit
@@ -48,6 +121,21 @@ impl SessionGuard {
     }
 }
 
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        // Return the permit, then serve the policy's next waiter (if any)
+        // under the same lock — the permit never rests on the slot while a
+        // waiter is queued.
+        let mut core = self
+            .slot
+            .core
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        core.permit_free = true;
+        admit_next_under_lock(&mut core, &self.slot);
+    }
+}
+
 struct PendingRegistration {
     slot: Arc<SessionSlot>,
 }
@@ -55,6 +143,147 @@ struct PendingRegistration {
 impl Drop for PendingRegistration {
     fn drop(&mut self) {
         self.slot.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The future one queued acquire parks on: it resolves when the slot's
+/// dispatch marks its node admitted. Dropping it before that — a cancelled
+/// waiter — removes the node; dropping it AFTER admission (the window
+/// between the waker firing and the next poll, e.g. an `abort()` or a
+/// `select!` arm winning) hands the permit back to the slot and re-dispatch
+/// it, so an aborted waiter can never take the permit with it.
+struct WaitAdmission {
+    slot: Arc<SessionSlot>,
+    node: Option<Arc<WaitNode>>,
+    registration: Option<PendingRegistration>,
+    session_id: String,
+}
+
+impl Future for WaitAdmission {
+    type Output = SessionGuard;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SessionGuard> {
+        let this = self.get_mut();
+        let node = this
+            .node
+            .as_ref()
+            .expect("WaitAdmission polled after completion");
+        let mut state = node
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.admitted {
+            state.admitted = false;
+            drop(state);
+            let _node = this.node.take().expect("node present");
+            let registration = this
+                .registration
+                .take()
+                .expect("registration present until resolve");
+            return Poll::Ready(SessionGuard {
+                slot: Arc::clone(&this.slot),
+                _registration: registration,
+                session_id: this.session_id.clone(),
+            });
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for WaitAdmission {
+    fn drop(&mut self) {
+        let Some(node) = self.node.take() else {
+            return; // resolved normally: the guard owns the permit
+        };
+        // This cancelled acquire's registration goes now (pending--): the
+        // re-dispatched waiter carries its own.
+        drop(self.registration.take());
+        let mut core = self
+            .slot
+            .core
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued = core
+            .waiters
+            .iter()
+            .position(|w| Arc::ptr_eq(w, &node))
+            .is_some();
+        if queued {
+            let pos = core
+                .waiters
+                .iter()
+                .position(|w| Arc::ptr_eq(w, &node))
+                .expect("position re-read after check");
+            core.waiters.remove(pos);
+            return;
+        }
+        // Not queued: either admitted-but-unpolled (the permit is in this
+        // node's hands) or fully resolved (unreachable here — the node was
+        // taken at resolve). Return the permit and serve the next waiter.
+        let was_admitted = node
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .admitted;
+        if was_admitted {
+            core.permit_free = true;
+            admit_next_under_lock(&mut core, &self.slot);
+        }
+    }
+}
+
+/// The admission policy over the slot's queued waiters: the oldest
+/// [`SessionClass::Interactive`] waiter, unless the interactive jump run
+/// has reached [`MAX_INTERACTIVE_RUN`] while a batch waiter waits — then
+/// the oldest batch waiter. FIFO within each class. Serves the chosen
+/// waiter (removed from the queue, marked admitted, woken) or leaves the
+/// permit resting on the slot when no waiter is queued.
+fn admit_next_under_lock(core: &mut SlotCore, slot: &SessionSlot) {
+    if core.waiters.is_empty() {
+        return;
+    }
+    let batch_exists = core.waiters.iter().any(|w| w.class == SessionClass::Batch);
+    let position = if batch_exists && core.interactive_run >= MAX_INTERACTIVE_RUN {
+        core.waiters
+            .iter()
+            .position(|w| w.class == SessionClass::Batch)
+            .unwrap_or(0)
+    } else {
+        core.waiters
+            .iter()
+            .position(|w| w.class == SessionClass::Interactive)
+            .or_else(|| {
+                core.waiters
+                    .iter()
+                    .position(|w| w.class == SessionClass::Batch)
+            })
+            .unwrap_or(0)
+    };
+    let node = core
+        .waiters
+        .remove(position)
+        .expect("the position was read under this same lock");
+    match node.class {
+        SessionClass::Interactive => {
+            core.interactive_run = core.interactive_run.saturating_add(1);
+        }
+        SessionClass::Batch => core.interactive_run = 0,
+    }
+    core.permit_free = false;
+    if let Ok(mut last) = slot.last_active.lock() {
+        *last = Instant::now();
+    }
+    let waker = {
+        let mut state = node
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.admitted = true;
+        state.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
 
@@ -114,7 +343,6 @@ impl SessionActorQueue {
             registration_hook: std::sync::Mutex::new(None),
         }
     }
-
     /// This queue's own limits as per-acquire params: what [`Self::acquire`]
     /// applies when the caller passes no policy of its own.
     pub fn params(&self) -> SessionQueueParams {
@@ -166,14 +394,53 @@ impl SessionActorQueue {
         session_id: &str,
         params: SessionQueueParams,
     ) -> Result<SessionGuard, SessionQueueError> {
-        let registration = {
+        self.acquire_classed_with(session_id, SessionClass::Batch, params)
+            .await
+    }
+
+    /// Acquire with an admission class: [`SessionClass::Interactive`] waiters
+    /// are admitted ahead of queued [`SessionClass::Batch`] waiters, under the
+    /// bounded-jump run of [`MAX_INTERACTIVE_RUN`]. Same-slot behavior as
+    /// [`Self::acquire_with`] in every other respect.
+    pub async fn acquire_classed(
+        &self,
+        session_id: &str,
+        class: SessionClass,
+    ) -> Result<SessionGuard, SessionQueueError> {
+        self.acquire_classed_with(session_id, class, self.params())
+            .await
+    }
+
+    /// [`Self::acquire_classed`] with an explicit per-acquire policy.
+    ///
+    /// The slot's single permit is handed out by one dispatch path
+    /// (`admit_next_under_lock`): on arrival the waiter joins the slot's
+    /// priority queue and the policy serves the head; on release the guard
+    /// returns the permit and the policy serves the next waiter. The
+    /// single-permit invariant is unchanged — one permit per slot, shared
+    /// by every class; the class decides only the serving ORDER.
+    ///
+    /// Dropping this future before it resolves — including cancellation by a
+    /// caller's `select!` arm — removes the waiter and releases the pending
+    /// registration (`PendingRegistration`'s `Drop`), so a cancelled waiter
+    /// never leaves a counted slot behind. Dropping it AFTER admission (the
+    /// window between the waker firing and the next poll) hands the permit
+    /// back to the slot and re-serves the queue. The WS permit wait's
+    /// client-gone branch relies on both properties.
+    pub async fn acquire_classed_with(
+        &self,
+        session_id: &str,
+        class: SessionClass,
+        params: SessionQueueParams,
+    ) -> Result<SessionGuard, SessionQueueError> {
+        let (slot, registration) = {
             let mut slots = self.slots.lock().await;
             let slot = slots
                 .entry(session_id.to_string())
                 .or_insert_with(|| {
                     Arc::new(SessionSlot {
-                        semaphore: Arc::new(Semaphore::new(1)),
-                        last_active: Mutex::new(Instant::now()),
+                        core: std::sync::Mutex::new(SlotCore::new()),
+                        last_active: std::sync::Mutex::new(Instant::now()),
                         pending: AtomicUsize::new(0),
                     })
                 })
@@ -192,29 +459,47 @@ impl SessionActorQueue {
             // Register while holding the map lock so idle eviction cannot
             // remove this slot before it sees the pending request.
             let current = slot.pending.fetch_add(1, Ordering::Relaxed);
-            let registration = PendingRegistration { slot };
+            let registration = PendingRegistration {
+                slot: Arc::clone(&slot),
+            };
             if current >= params.max_queue_depth {
+                // The registration drops here, releasing the pending count.
                 return Err(SessionQueueError::QueueFull {
                     session_id: session_id.to_string(),
                     depth: current,
                 });
             }
-
-            registration
+            (slot, registration)
         };
 
-        // Acquire owned permit with the acquire's own timeout
-        let sem = registration.slot.semaphore.clone();
-        match tokio::time::timeout(params.lock_timeout, sem.acquire_owned()).await {
-            Ok(Ok(permit)) => {
-                *registration.slot.last_active.lock().await = Instant::now();
-                Ok(SessionGuard {
-                    _permit: permit,
-                    _registration: registration,
-                    session_id: session_id.to_string(),
-                })
+        // Join the slot's priority queue; if the permit is resting on the
+        // slot (its queue was empty), the policy serves this waiter (or an
+        // older one, should the invariant ever be violated) right here.
+        let node = Arc::new(WaitNode::new(class));
+        {
+            let mut core = slot
+                .core
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            core.waiters.push_back(Arc::clone(&node));
+            if core.permit_free {
+                debug_assert!(
+                    core.waiters.len() == 1,
+                    "permit_free implies an empty waiter queue"
+                );
+                admit_next_under_lock(&mut core, &slot);
             }
-            Ok(Err(_)) | Err(_) => Err(SessionQueueError::Timeout {
+        }
+
+        let wait = WaitAdmission {
+            slot: Arc::clone(&slot),
+            node: Some(node),
+            registration: Some(registration),
+            session_id: session_id.to_string(),
+        };
+        match tokio::time::timeout(params.lock_timeout, wait).await {
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(SessionQueueError::Timeout {
                 session_id: session_id.to_string(),
             }),
         }
@@ -243,7 +528,7 @@ impl SessionActorQueue {
 
         let mut to_remove = Vec::new();
         for (key, slot) in slots.iter() {
-            let last = *slot.last_active.lock().await;
+            let last = *slot.last_active.lock().unwrap_or_else(|p| p.into_inner());
             if now.duration_since(last) > ttl && slot.pending.load(Ordering::Relaxed) == 0 {
                 to_remove.push(key.clone());
             }
@@ -520,5 +805,211 @@ mod tests {
             .await
             .expect("the base waiter completes")
             .expect("admitted");
+    }
+
+    // ── S4 (spec #2984): admission-class priority ───────────────────────
+
+    /// A waiter admitted through the classed path records its index; the
+    /// marker channel order IS the admission order (each waiter sends once,
+    /// in the order it was admitted, then releases so the next admission
+    /// fires). The channel is tokio's unbounded mpsc: the async recv keeps
+    /// the current-thread test runtime live while the test waits — a
+    /// blocking std recv would starve the very task that sends.
+    async fn spawn_waiter(
+        queue: &Arc<SessionActorQueue>,
+        idx: usize,
+        key: &str,
+        class: SessionClass,
+        tx: tokio::sync::mpsc::UnboundedSender<usize>,
+    ) -> tokio::task::JoinHandle<()> {
+        let q = queue.clone();
+        let key = key.to_string();
+        zeroclaw_spawn::spawn!(async move {
+            let guard = q.acquire_classed(&key, class).await.expect("admitted");
+            let _ = tx.send(idx);
+            drop(guard);
+        })
+    }
+
+    async fn wait_depth(queue: &SessionActorQueue, key: &str, depth: usize) {
+        while queue.queue_depth(key).await < depth {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The next admission marker, bounded: the async recv yields so the
+    /// admitted waiter can run.
+    async fn next_admission(rx: &mut tokio::sync::mpsc::UnboundedReceiver<usize>) -> usize {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a waiter is admitted within 2s")
+            .expect("the marker channel stays open")
+    }
+
+    #[tokio::test]
+    async fn interactive_jumps_a_waiting_batch() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // The holder is a plain acquire (Batch classed).
+        let guard = queue.acquire("s1").await.unwrap();
+        let batch = spawn_waiter(&queue, 0, "s1", SessionClass::Batch, tx.clone()).await;
+        wait_depth(&queue, "s1", 2).await;
+        let interactive =
+            spawn_waiter(&queue, 1, "s1", SessionClass::Interactive, tx.clone()).await;
+        wait_depth(&queue, "s1", 3).await;
+
+        drop(guard);
+        let first = next_admission(&mut rx).await;
+        assert_eq!(
+            first, 1,
+            "the interactive waiter must be admitted ahead of the waiting batch"
+        );
+        let second = next_admission(&mut rx).await;
+        assert_eq!(second, 0, "the jumped batch waiter is not starved");
+        drop((batch, interactive));
+    }
+
+    #[tokio::test]
+    async fn batch_waiter_is_admitted_after_eight_consecutive_interactive() {
+        let queue = Arc::new(SessionActorQueue::new(16, 30, 600));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let guard = queue.acquire("s1").await.unwrap();
+        let batch = spawn_waiter(&queue, 100, "s1", SessionClass::Batch, tx.clone()).await;
+        wait_depth(&queue, "s1", 2).await;
+        let mut interactives = Vec::new();
+        for i in 0..9usize {
+            interactives
+                .push(spawn_waiter(&queue, i, "s1", SessionClass::Interactive, tx.clone()).await);
+            wait_depth(&queue, "s1", 3 + i).await;
+        }
+
+        drop(guard);
+        let mut order = Vec::new();
+        for _ in 0..10 {
+            order.push(next_admission(&mut rx).await);
+        }
+        assert_eq!(
+            order,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 100, 8],
+            "at most {MAX_INTERACTIVE_RUN} consecutive interactive admissions, then the batch waiter"
+        );
+        drop(batch);
+    }
+
+    #[tokio::test]
+    async fn plain_acquire_is_batch_classed() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let guard = queue.acquire("s1").await.unwrap();
+        // The compat waiter (acquire) is queued FIRST; if acquire() were
+        // interactive-classed, FIFO-within-class would admit it.
+        let compat_tx = tx.clone();
+        let compat_queue = queue.clone();
+        let compat = zeroclaw_spawn::spawn!(async move {
+            let guard = compat_queue.acquire("s1").await.expect("admitted");
+            let _ = compat_tx.send(0);
+            drop(guard);
+        });
+        wait_depth(&queue, "s1", 2).await;
+        let interactive =
+            spawn_waiter(&queue, 1, "s1", SessionClass::Interactive, tx.clone()).await;
+        wait_depth(&queue, "s1", 3).await;
+
+        drop(guard);
+        let first = next_admission(&mut rx).await;
+        assert_eq!(
+            first, 1,
+            "acquire() is Batch classed: the later interactive waiter jumps it"
+        );
+        drop((compat, interactive));
+    }
+
+    #[tokio::test]
+    async fn batch_waiters_admit_fifo_among_themselves() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let guard = queue.acquire("s1").await.unwrap();
+        let first = spawn_waiter(&queue, 0, "s1", SessionClass::Batch, tx.clone()).await;
+        wait_depth(&queue, "s1", 2).await;
+        let second = spawn_waiter(&queue, 1, "s1", SessionClass::Batch, tx.clone()).await;
+        wait_depth(&queue, "s1", 3).await;
+
+        drop(guard);
+        assert_eq!(
+            next_admission(&mut rx).await,
+            0,
+            "arrival order is preserved within the batch class"
+        );
+        assert_eq!(next_admission(&mut rx).await, 1);
+        drop((first, second));
+    }
+
+    /// A cancelled interactive waiter leaves no hole in the priority order:
+    /// the next admission follows the policy over the REMAINING waiters.
+    #[tokio::test]
+    async fn cancelled_interactive_waiter_leaves_the_priority_order_intact() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let guard = queue.acquire("s1").await.unwrap();
+        let cancelled = spawn_waiter(&queue, 0, "s1", SessionClass::Interactive, tx.clone()).await;
+        wait_depth(&queue, "s1", 2).await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(
+            queue.queue_depth("s1").await,
+            1,
+            "the cancelled waiter deregisters"
+        );
+
+        let batch = spawn_waiter(&queue, 1, "s1", SessionClass::Batch, tx.clone()).await;
+        wait_depth(&queue, "s1", 2).await;
+        drop(guard);
+        assert_eq!(
+            next_admission(&mut rx).await,
+            1,
+            "the cancelled waiter neither holds the permit nor the queue's order"
+        );
+        drop(batch);
+    }
+
+    /// A waiter cancelled after being ADMITTED but before its next poll must
+    /// not take the permit with it: the permit is handed back to the slot,
+    /// and the pending registration is released.
+    #[tokio::test]
+    async fn waiter_cancelled_between_admission_and_poll_hands_the_permit_forward() {
+        let queue = Arc::new(SessionActorQueue::new(8, 30, 600));
+        let holder = queue.acquire("s1").await.unwrap();
+
+        let compat_queue = queue.clone();
+        let admitted =
+            zeroclaw_spawn::spawn!(
+                async move { compat_queue.acquire("s1").await.expect("admitted") }
+            );
+        while queue.queue_depth("s1").await < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // On the current-thread test runtime the woken waiter has not polled
+        // yet: aborting here lands in the admitted-but-unpolled window.
+        drop(holder);
+        admitted.abort();
+        let _ = admitted.await;
+        assert_eq!(
+            queue.queue_depth("s1").await,
+            0,
+            "the aborted waiter released its pending registration"
+        );
+
+        // The permit must be free again — a fresh acquire succeeds without
+        // waiting out the clock.
+        let reacquired = tokio::time::timeout(Duration::from_secs(2), queue.acquire("s1"))
+            .await
+            .expect("the permit was not leaked by the aborted waiter");
+        drop(reacquired);
     }
 }

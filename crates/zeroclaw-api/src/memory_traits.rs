@@ -779,6 +779,18 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     /// Health check
     async fn health_check(&self) -> bool;
 
+    /// Drain any pending asynchronous audit writes, best-effort.
+    ///
+    /// Default: no-op. A backend that writes its audit trail asynchronously
+    /// (off the caller's turn path) overrides this so a caller — a test
+    /// asserting on the audit rows, or a future graceful-shutdown drain —
+    /// gets a deterministic point at which every record issued BEFORE the
+    /// call has landed. Never blocks the caller indefinitely: a stalled
+    /// audit writer surfaces as an `Err` from this call, not a hang.
+    async fn flush_audit(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Mark entries as superseded by a newer row.
     ///
     /// Default: no-op. SQL backends can override this with reversible
