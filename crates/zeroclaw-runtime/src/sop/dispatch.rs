@@ -228,6 +228,7 @@ impl<'a> SopIngress<'a> {
                 return SopIngressOutcome::Unavailable(reason);
             };
 
+            let entry_lock_started = std::time::Instant::now();
             let max_bytes = match engine.lock() {
                 Ok(eng) => {
                     if !eng.wants_source(source) {
@@ -245,6 +246,7 @@ impl<'a> SopIngress<'a> {
                     return SopIngressOutcome::Unavailable(reason);
                 }
             };
+            super::record_phase_duration(module_path!(), "dispatch_entry_lock", entry_lock_started);
 
             let Some(audit) = self.audit else {
                 let reason = SopIngressUnavailable::MissingAudit;
@@ -614,18 +616,23 @@ async fn apply_decisions(
     decided: &mut HashMap<String, RunDecision>,
     results: &mut Vec<DispatchResult>,
 ) -> Vec<String> {
-    let gated = match engine.lock() {
-        Ok(eng) => matched_names
-            .iter()
-            .filter_map(|name| {
-                let sop = eng.get_sop(name)?;
-                let spec = sop.decision.clone()?;
-                let model = eng.decision_model(&spec.model);
-                Some((sop.clone(), spec, model))
-            })
-            .collect::<Vec<_>>(),
-        // A poisoned lock is reported by the start phase that follows.
-        Err(_) => return matched_names,
+    let gated = {
+        let gated_lock_started = std::time::Instant::now();
+        let gated = match engine.lock() {
+            Ok(eng) => matched_names
+                .iter()
+                .filter_map(|name| {
+                    let sop = eng.get_sop(name)?;
+                    let spec = sop.decision.clone()?;
+                    let model = eng.decision_model(&spec.model);
+                    Some((sop.clone(), spec, model))
+                })
+                .collect::<Vec<_>>(),
+            // A poisoned lock is reported by the start phase that follows.
+            Err(_) => return matched_names,
+        };
+        super::record_phase_duration(module_path!(), "decision_gather_lock", gated_lock_started);
+        gated
     };
     if gated.is_empty() {
         return matched_names;
@@ -766,6 +773,7 @@ async fn dispatch_sop_event_filtered(
     active_dedup: Option<&str>,
     authorize: Option<&SopAdmissionCheck<'_>>,
 ) -> Vec<DispatchResult> {
+    let safety_started = std::time::Instant::now();
     let safety = match engine.lock() {
         Ok(eng) => ContentSafety::from_sop_config(eng.config()),
         Err(e) => {
@@ -780,6 +788,7 @@ async fn dispatch_sop_event_filtered(
             return vec![];
         }
     };
+    super::record_phase_duration(module_path!(), "dispatch_safety_lock", safety_started);
     let event = match safety.screen_event(&event) {
         ScreenVerdict::Allow { event, outcome } => {
             if let ScanOutcome::Suspicious { patterns, score } = outcome
@@ -878,6 +887,14 @@ async fn dispatch_sop_event_filtered(
     let mut pending_deterministic = Vec::new();
 
     {
+        let start_hold_started = std::time::Instant::now();
+        let start_hold_span = ::zeroclaw_log::info_span!(
+            target: "zeroclaw_log_internal_scope",
+            "zeroclaw_scope",
+            sop_phase = "dispatch_start_hold",
+        );
+        let _start_hold_guard = start_hold_span.enter();
+        let start_lock_started = std::time::Instant::now();
         let mut eng = match engine.lock() {
             Ok(e) => e,
             Err(e) => {
@@ -892,6 +909,11 @@ async fn dispatch_sop_event_filtered(
                 return vec![];
             }
         };
+        super::record_phase_duration(
+            module_path!(),
+            "dispatch_start_lock_wait",
+            start_lock_started,
+        );
 
         // Keep producer/delivery idempotency orthogonal to admission. This pre-pass
         // removes SOPs already active for a shared producer key, or already known to
@@ -1353,6 +1375,7 @@ async fn dispatch_sop_event_filtered(
                 }
             }
         }
+        super::record_phase_duration(module_path!(), "dispatch_start_hold", start_hold_started);
     } // lock dropped
 
     for (run_id, sop_name, first_action) in pending_deterministic {

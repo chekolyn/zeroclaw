@@ -765,7 +765,9 @@ impl SopEngine {
         decision: super::approval::ApprovalDecision,
         principal: super::approval::ApprovalPrincipal,
     ) -> Result<super::approval::BrokerOutcome> {
-        self.resolve_via_broker_inner(run_id, decision, principal, false)
+        crate::sop::instrument_phase("resolve_hold", || {
+            self.resolve_via_broker_inner(run_id, decision, principal, false)
+        })
     }
 
     fn resolve_via_broker_inner(
@@ -1363,6 +1365,16 @@ impl SopEngine {
         run_id: &str,
         max_pending: Option<usize>,
     ) -> ActivePersistOutcome {
+        crate::sop::instrument_phase("persist_active_hold", || {
+            self.persist_active_checked_with_capacity_inner(run_id, max_pending)
+        })
+    }
+
+    fn persist_active_checked_with_capacity_inner(
+        &self,
+        run_id: &str,
+        max_pending: Option<usize>,
+    ) -> ActivePersistOutcome {
         let Some(run) = self.active_runs.get(run_id) else {
             return ActivePersistOutcome::Saved;
         };
@@ -1469,6 +1481,16 @@ impl SopEngine {
     /// outcome. Used by `resolve_gate` so the durable gate ledger cannot get ahead
     /// of the run state transition it authorizes.
     pub(crate) fn persist_active_with_gate_event(
+        &self,
+        run_id: &str,
+        event: &SopEventRecord,
+    ) -> Result<()> {
+        crate::sop::instrument_phase("persist_gate_hold", || {
+            self.persist_active_with_gate_event_inner(run_id, event)
+        })
+    }
+
+    fn persist_active_with_gate_event_inner(
         &self,
         run_id: &str,
         event: &SopEventRecord,
@@ -1922,6 +1944,10 @@ impl SopEngine {
 
     /// Persist a run that has reached a terminal state and release its claim atomically.
     fn persist_terminal(&self, run: &SopRun) -> Result<()> {
+        crate::sop::instrument_phase("persist_terminal_hold", || self.persist_terminal_inner(run))
+    }
+
+    fn persist_terminal_inner(&self, run: &SopRun) -> Result<()> {
         // The terminal write is the run's final revision; advance past the last
         // active snapshot so the store's revision guard accepts it.
         let pr = self.persisted_run(run);
@@ -1949,6 +1975,16 @@ impl SopEngine {
     /// terminal run, release its claim, and append the gate-resolution ledger row
     /// in one store transaction.
     fn persist_terminal_with_gate_event(&self, run: &SopRun, event: &SopEventRecord) -> Result<()> {
+        crate::sop::instrument_phase("persist_terminal_gate_hold", || {
+            self.persist_terminal_with_gate_event_inner(run, event)
+        })
+    }
+
+    fn persist_terminal_with_gate_event_inner(
+        &self,
+        run: &SopRun,
+        event: &SopEventRecord,
+    ) -> Result<()> {
         let pr = self.persisted_run(run);
         self.store
             .finish_run_with_event(&run.run_id, &pr, event)
@@ -2217,6 +2253,10 @@ impl SopEngine {
     /// authoritative requires a store-level two-phase reservation (a follow-up); the
     /// single-daemon deployment - the common case - is fully authoritative today.
     pub fn evaluate_admission(&self, sop_name: &str) -> SopAdmission {
+        crate::sop::instrument_phase("admission_hold", || self.evaluate_admission_inner(sop_name))
+    }
+
+    fn evaluate_admission_inner(&self, sop_name: &str) -> SopAdmission {
         let sop = match self.get_sop(sop_name) {
             Some(s) => s,
             None => {
@@ -5227,6 +5267,10 @@ impl SopEngine {
     /// durable store directly, so it reflects exactly what the running engine
     /// knows (active set + `max_finished_runs` retention window).
     pub fn run_summaries(&self, sop_name: Option<&str>) -> Vec<SopRunSummary> {
+        crate::sop::instrument_phase("run_summaries_hold", || self.run_summaries_inner(sop_name))
+    }
+
+    fn run_summaries_inner(&self, sop_name: Option<&str>) -> Vec<SopRunSummary> {
         let mut out: Vec<SopRunSummary> = self
             .active_runs
             .values()
@@ -6297,7 +6341,9 @@ impl SopEngine {
         let dir = sop.location.as_deref().unwrap_or(temp_dir.as_path());
         let state_file = dir.join(format!("{run_id}.state.json"));
         let json = serde_json::to_string_pretty(&state)?;
+        let state_write_started = std::time::Instant::now();
         std::fs::write(&state_file, json)?;
+        super::record_phase_duration(module_path!(), "state_file_write_hold", state_write_started);
 
         Ok(state_file)
     }
@@ -6312,7 +6358,14 @@ impl SopEngine {
             .and_then(|sop| sop.location.clone())
             .unwrap_or(temp_dir);
         let path = dir.join(format!("{}.state.json", run.run_id));
-        match std::fs::remove_file(&path) {
+        let state_remove_started = std::time::Instant::now();
+        let removal = std::fs::remove_file(&path);
+        super::record_phase_duration(
+            module_path!(),
+            "state_file_remove_hold",
+            state_remove_started,
+        );
+        match removal {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {

@@ -304,35 +304,37 @@ impl SopRunStore for SqliteRunStore {
     }
 
     fn save_run(&self, run: &PersistedRun) -> Result<(), StoreError> {
-        let mut g = self.lock()?;
-        let id = run.run_id();
-        let json = serde_json::to_string(run)?;
-        let tx = write_transaction(&mut g)?;
-        let existing: Option<(i64, String, bool)> = tx
-            .query_row(
-                "SELECT revision, json, terminal FROM sop_runs WHERE run_id=?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        crate::sop::instrument_phase("store_save_run", || {
+            let mut g = self.lock()?;
+            let id = run.run_id();
+            let json = serde_json::to_string(run)?;
+            let tx = write_transaction(&mut g)?;
+            let existing: Option<(i64, String, bool)> = tx
+                .query_row(
+                    "SELECT revision, json, terminal FROM sop_runs WHERE run_id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if let Some((rev, existing_json, terminal)) = existing {
+                guard_terminal(id, terminal, &existing_json, &json, false)?;
+                guard_revision(id, rev as u64, &existing_json, run.revision, &json)?;
+            }
+            tx.execute(
+                "INSERT INTO sop_runs (run_id, revision, terminal, last_progress_at, json)
+                 VALUES (?1, ?2, 0, ?3, ?4)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                     revision=excluded.revision,
+                     terminal=excluded.terminal,
+                     last_progress_at=excluded.last_progress_at,
+                     json=excluded.json",
+                params![id, run.revision as i64, run.last_progress_at, json],
             )
-            .optional()
             .map_err(sql_err)?;
-        if let Some((rev, existing_json, terminal)) = existing {
-            guard_terminal(id, terminal, &existing_json, &json, false)?;
-            guard_revision(id, rev as u64, &existing_json, run.revision, &json)?;
-        }
-        tx.execute(
-            "INSERT INTO sop_runs (run_id, revision, terminal, last_progress_at, json)
-             VALUES (?1, ?2, 0, ?3, ?4)
-             ON CONFLICT(run_id) DO UPDATE SET
-                 revision=excluded.revision,
-                 terminal=excluded.terminal,
-                 last_progress_at=excluded.last_progress_at,
-                 json=excluded.json",
-            params![id, run.revision as i64, run.last_progress_at, json],
-        )
-        .map_err(sql_err)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(())
+            tx.commit().map_err(sql_err)?;
+            Ok(())
+        })
     }
 
     fn save_run_with_pending_capacity(
