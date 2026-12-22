@@ -17,9 +17,22 @@ the same function body that calls blocking filesystem work
 (`std::fs::*`, `read_dir`, `canonicalize`, `File::open`, the recursive walk
 helpers) or `std::thread::sleep`.
 
+The transitive-callee pass (added by the V47 swarm-hotpath lane): a lock
+guard is also flagged when its live window calls a function that itself
+reaches a blocking call through same-crate callees — the shape the SOP start
+phase carries (dispatch.rs's start critical section holds the shared
+`Arc<std::sync::Mutex<SopEngine>>` guard while `start_run_*`/`persist_*`
+engine callees write the state file). Resolution is name-based over the
+scanned roots: the gate builds every function's call set, seeds the set that
+directly match a blocking signature, and closes it transitively. Same-name
+functions in other modules can therefore produce a flagged site whose real
+callee does not block — such a site is allowlisted with its reason, like the
+pre-existing sites.
+
 What it cannot see (the honest false-negative boundary): blocking work hiding
-behind an unlisted helper name, locks taken and guarded across callee bodies
-(the check is per function), and blocking work on a thread the guard's own
+behind a name that is not itself a function call expression in the window,
+cross-crate callee bodies whose names are not defined in the scanned roots,
+and blocking work on a thread the guard's own
 spawned (that is the FIX shape, and it flags nothing — the guard is not held
 on the spawning side's function body... unless the spawn is not in the list,
 which is why `spawn_blocking`/thread spawns are not blocking-work signatures).
@@ -52,6 +65,16 @@ DEFAULT_SCAN_ROOTS = [
     # the consumers' filesystem work here would be the same stall class
     # one layer down.
     "crates/zeroclaw-infra/src/fsnapshot.rs",
+    # The SOP/swarm hotpath (the V47 swarm-hotpath lane): the shared
+    # Arc<std::sync::Mutex<SopEngine>> serializes every SOP surface
+    # (gateway API/WS/MQTT dispatch/webhook triggers/cron), so a guard
+    # alive across blocking fs work here stalls every SOP surface at
+    # once — the same class the sop engine's own persist paths carry.
+    "crates/zeroclaw-runtime/src/sop",
+    # The channels orchestrator drives MQTT dispatch into the same
+    # shared engine; a guard-across-fs here is the same stall class on
+    # the MQTT bus path.
+    "crates/zeroclaw-channels/src/orchestrator",
 ]
 
 # Zero-argument lock-acquisition calls whose guard binding is tracked. A
@@ -89,6 +112,25 @@ ALLOWLIST: dict[str, str] = {
     # during enrollment (bounded reads, no walk, not the per-turn path).
     "crates/zeroclaw-gateway/src/api_oidc_enroll.rs::handle_certificate":
         "config guard across bounded explicit-file cert reads (enrollment, not the turn path)",
+}
+
+# SOP engine state-file operations whose blocking shape is the documented
+# contract, exempted BY CALLEE NAME from the transitive pass (one reason each
+# instead of one entry per call site). The checkpoint write's synchronous
+# error propagation is test-pinned
+# (engine.rs checkpoint_state_file_failure_keeps_run_executing_and_claim_renewed),
+# the park snapshot's presence is asserted synchronously by the park tests,
+# and the store — not the file — is the durability gate; each op is one
+# bounded small write/unlink/read measured p50 sub-millisecond in the
+# swarm-hotpath audit. A NEW blocking-reaching callee is not exempted: any
+# other chain still flags.
+ALLOWLISTED_BLOCKING_CALLEES: dict[str, str] = {
+    "persist_deterministic_state":
+        "the deterministic park snapshot's synchronous write is the checkpoint error contract (test-pinned); one bounded write, the store is the durability gate",
+    "remove_deterministic_state_file":
+        "best-effort single unlink of a terminal run's snapshot; missing-file tolerated; one bounded dirent op",
+    "load_deterministic_state":
+        "the state-file read has no production caller (test-only resume artifact); one bounded read",
 }
 
 
@@ -245,8 +287,92 @@ def line_of(source: str, offset: int) -> int:
 # their parent) never gate — test code may block freely.
 TEST_FILE_SUFFIXES = ("_tests.rs", "_test.rs")
 
+# A call-expression shape: `name(` — macro invocations (`name!(`) do not match.
+CALL_EXPRESSION = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(")
 
-def scan_file(path: Path, repo_root: Path) -> list[tuple[str, str, str]]:
+# The roots whose function definitions form the transitive-callee universe.
+# The transitive pass exists to freeze the SOP/swarm stall class (the shared
+# `Arc<std::sync::Mutex<SopEngine>>` held across engine callees that write
+# state files); a whole-tree universe drowns the signal in ubiquitous
+# std/collection method names, so the closure is computed over the class's
+# home trees only, and a guard window anywhere in the scanned roots is
+# checked against it.
+CALLEE_SCAN_ROOTS = [
+    "crates/zeroclaw-runtime/src/sop/engine.rs",
+    "crates/zeroclaw-runtime/src/sop/dispatch.rs",
+    "crates/zeroclaw-runtime/src/sop/executor.rs",
+    "crates/zeroclaw-runtime/src/sop/store",
+    "crates/zeroclaw-runtime/src/sop/restore_drive.rs",
+    "crates/zeroclaw-runtime/src/sop/audit.rs",
+    "crates/zeroclaw-runtime/src/sop/approval",
+    "crates/zeroclaw-runtime/src/sop/procedural_memory.rs",
+]
+
+# Ubiquitous method names excluded from the call graph's edges. A blocking
+# function carrying one of these names is invisible to the transitive pass
+# (the documented boundary); the direct per-function check still sees its own
+# body everywhere.
+UBIQUITOUS_CALLEE_NAMES = frozenset(
+    {
+        "get", "get_mut", "insert", "remove", "clone", "iter", "iter_mut",
+        "len", "is_empty", "entry", "push", "pop", "count", "into_inner",
+        "unwrap", "expect", "ok", "err", "as_str", "to_string", "to_owned",
+        "from", "new", "default", "lock", "read", "write", "contains_key",
+        "keys", "values", "drain", "retain", "extend", "map", "filter",
+        "fold", "sum", "min", "max", "last", "first", "next", "collect",
+        "join", "split", "trim", "chars", "bytes", "index", "par_iter",
+        "take", "replace", "swap", "dedup", "sort", "reverse", "clear",
+        "with_capacity", "capacity", "reserve", "shrink_to_fit", "as_ref",
+        "as_mut", "borrow", "borrow_mut", "upgrade", "downgrade", "poll",
+        # The std iterator/option/result vocabulary whose names collide with
+        # function definitions somewhere in any large tree; an edge through
+        # one of them poisons innocent functions into the reach set.
+        "find", "and_then", "or_else", "map_err", "filter_map", "cloned",
+        "copied", "as_deref", "as_slice", "as_bytes", "is_ok", "is_err",
+        "is_some", "is_none", "contains", "starts_with", "ends_with",
+        "parse", "to_vec", "from_str", "sort_by", "sort_by_key", "rev",
+        "enumerate", "zip", "chain", "then", "then_some", "rfind",
+        "position", "any", "all", "inspect", "for_each", "flat_map",
+        "unwrap_or", "unwrap_or_else", "unwrap_or_default", "ok_or",
+        "ok_or_else", "to_owned", "as_mut_slice", "split_once", "rsplit",
+        "splitn", "matches", "trim_start", "trim_end", "to_lowercase",
+        "to_uppercase", "display", "to_string_lossy", "into_string",
+        "into_owned", "repeat", "pow", "sqrt", "checked_add", "saturating_sub",
+    }
+)
+
+
+def collect_function_graph(path: Path) -> list[tuple[str, set[str], bool]]:
+    """One entry per non-test function: (name, called names, directly blocking).
+
+    The call set is every call-expression identifier in the body; the blocking
+    flag is a direct blocking-signature match in the body. Test-region
+    functions are excluded — test code may block freely and must not poison
+    the reach set with calls production code never makes.
+    """
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if raw.lstrip().startswith("#![cfg(test)]"):
+        return []
+    clean = strip_comments_and_strings(raw)
+    matches = brace_matches(clean)
+    skips = skip_test_regions(clean, matches)
+    bodies = function_bodies(clean)
+    out: list[tuple[str, set[str], bool]] = []
+    for open_brace, close_brace, name in bodies:
+        if any(a <= open_brace <= b for a, b in skips):
+            continue
+        body = clean[open_brace:close_brace]
+        calls = {m.group(1) for m in CALL_EXPRESSION.finditer(body)}
+        blocking = any(call in body for call in BLOCKING_CALLS)
+        out.append((name, calls, blocking))
+    return out
+
+
+def scan_file(
+    path: Path,
+    repo_root: Path,
+    blocking_reach: frozenset[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
     """Return (function name, reason, line) findings for one file."""
     raw = path.read_text(encoding="utf-8", errors="replace")
     if raw.lstrip().startswith("#![cfg(test)]"):
@@ -297,22 +423,102 @@ def scan_file(path: Path, repo_root: Path) -> list[tuple[str, str, str]]:
         if dropped:
             guard_end = m.end() + dropped.start()
         window = clean[m.end() : guard_end]
+        hit = None
         for call in BLOCKING_CALLS:
             pos = window.find(call)
             if pos != -1:
-                line = line_of(raw, m.end() + pos)
-                site = (fn_name, name)
-                if site not in seen_site:
-                    seen_site.add(site)
-                    findings.append(
-                        (
-                            fn_name,
-                            f"lock guard `{name}` alive across blocking call `{call.strip('(')}`",
-                            str(line),
-                        )
-                    )
+                hit = (call, m.end() + pos, "direct")
                 break
+        if hit is None and blocking_reach:
+            # Receiver-scoped callee matching: the shared-holder shape is the
+            # guard variable's own method call reaching blocking work inside
+            # the callee (`eng.start_run_with_mode(...)` under the engine
+            # guard). Calls on OTHER receivers (`conn.execute(...)`,
+            # `tx.send(...)`) are different holders of different locks and
+            # stay out of this pass.
+            receiver_re = re.compile(
+                rf"(?<![\w.]){re.escape(name)}\s*\.\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\("
+            )
+            best: tuple[str, int] | None = None
+            for callee_m in receiver_re.finditer(window):
+                method = callee_m.group(1)
+                if method in UBIQUITOUS_CALLEE_NAMES or method not in blocking_reach:
+                    continue
+                if method in ALLOWLISTED_BLOCKING_CALLEES:
+                    continue  # the documented contract; the reason prints on every run
+                candidate = (method, callee_m.start(), "callee")
+                if best is None or candidate[1] < best[1]:
+                    best = candidate
+            if best is not None:
+                hit = best
+        if hit is not None:
+            call, hit_offset, kind = hit
+            line = line_of(raw, hit_offset)
+            site = (fn_name, name)
+            if site not in seen_site:
+                seen_site.add(site)
+                reason = (
+                    f"lock guard `{name}` alive across blocking call `{call.strip('(')}`"
+                    if kind == "direct"
+                    else f"lock guard `{name}` alive across blocking-reaching callee `{call}()`"
+                )
+                findings.append((fn_name, reason, str(line)))
     return findings
+
+
+def collect_reach(root_paths: list[Path]) -> tuple[frozenset[str], int]:
+    """The transitive blocking-reach set over the callee roots' functions.
+
+    Seeds: functions whose own body directly matches a blocking signature.
+    Closure: a function joins the set when it calls a member (ubiquitous
+    method names excluded from the edges). Name-based over `CALLEE_SCAN_ROOTS`
+    plus any explicitly passed files (the self-test's fixtures), so a fixture
+    pair can exercise the transitive shape; a same-named function in an
+    unscanned module is invisible to it (the documented boundary).
+    """
+    callee_roots = []
+    for root in CALLEE_SCAN_ROOTS:
+        p = Path(root)
+        if not p.is_absolute():
+            p = REPO_ROOT / root
+        if p.exists():
+            callee_roots.append(p)
+    callee_roots.extend(p for p in root_paths if p.is_file())
+    universe: dict[str, set[str]] = {}
+    callers: dict[str, set[str]] = {}
+    seeds: set[str] = set()
+    for root in callee_roots:
+        files = sorted(root.rglob("*.rs")) if root.is_dir() else [root]
+        for path in files:
+            if path.name.endswith(TEST_FILE_SUFFIXES):
+                continue
+            try:
+                for name, calls, blocking in collect_function_graph(path):
+                    calls.difference_update(UBIQUITOUS_CALLEE_NAMES)
+                    universe.setdefault(name, set()).update(calls)
+                    for callee in calls:
+                        callers.setdefault(callee, set()).add(name)
+                    if blocking:
+                        seeds.add(name)
+            except OSError:
+                continue  # the scan pass reports unreadable files itself
+    # The shared-holder shape flows UP the call graph: a guard window calling
+    # a function that transitively CALLS a blocking seed is the stall shape,
+    # so the closure walks callers-of-seeds, not callees-of-seeds. Seeds that
+    # carry a documented contract (ALLOWLISTED_BLOCKING_CALLEES) are excluded
+    # from the closure, so a chain that terminates only in an exempted seed
+    # is exempt while any chain through a non-exempted seed still flags.
+    exempted = set(ALLOWLISTED_BLOCKING_CALLEES)
+    reach: set[str] = seeds - exempted
+    worklist = list(reach)
+    while worklist:
+        current = worklist.pop()
+        for caller in callers.get(current, ()):
+            if caller in reach or caller not in universe:
+                continue
+            reach.add(caller)
+            worklist.append(caller)
+    return frozenset(reach), len(universe)
 
 
 def main(argv: list[str]) -> int:
@@ -330,6 +536,7 @@ def main(argv: list[str]) -> int:
 
     findings: list[tuple[str, str, str]] = []
     scanned = 0
+    blocking_reach, universe_size = collect_reach(root_paths)
     for root in root_paths:
         files = sorted(root.rglob("*.rs")) if root.is_dir() else [root]
         for path in files:
@@ -343,7 +550,7 @@ def main(argv: list[str]) -> int:
                 except ValueError:
                     pass  # an out-of-repo fixture path: key it as-is
             try:
-                for fn_name, reason, line in scan_file(path, REPO_ROOT):
+                for fn_name, reason, line in scan_file(path, REPO_ROOT, blocking_reach):
                     key = f"{rel}::{fn_name}"
                     if key in ALLOWLIST:
                         continue
@@ -353,6 +560,10 @@ def main(argv: list[str]) -> int:
                 return 2
 
     print(f"hotpath-blocking-lock gate: scanned {scanned} file(s) across {len(scan_roots)} root(s)")
+    print(f"blocking-reach closure: {len(blocking_reach)} function(s) of {universe_size} indexed")
+    print(f"exempted blocking callees (documented contracts): {len(ALLOWLISTED_BLOCKING_CALLEES)}")
+    for name, reason in sorted(ALLOWLISTED_BLOCKING_CALLEES.items()):
+        print(f"  {name}() — {reason}")
     allowlisted = [
         f"  {key} — {reason}" for key, reason in sorted(ALLOWLIST.items())
     ]

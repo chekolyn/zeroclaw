@@ -106,12 +106,87 @@ fn read_cached(path: &Path) -> String {
 EOF
 expect_pass "a plain lock-and-read function is clean" "$fixture_dir/quiet_shape.rs"
 
+# ── Positive (the transitive pass): a guard alive across a receiver method
+# whose own body does the blocking fs work — the SOP start-phase shape
+# (dispatch.rs's start critical section calling engine persist methods).
+cat > "$fixture_dir/transitive_callee.rs" <<'EOF'
+pub struct Engine {
+    path: std::path::PathBuf,
+    step: u32,
+}
+
+impl Engine {
+    pub fn start_run_with_mode(&mut self, mode: u32) {
+        self.step = mode;
+        let _ = std::fs::write(&self.path, "state");
+    }
+}
+EOF
+cat > "$fixture_dir/transitive_caller.rs" <<'EOF'
+fn dispatch_start(engine: &std::sync::Mutex<Engine>) {
+    let mut eng = engine.lock().unwrap();
+    eng.start_run_with_mode(7);
+}
+EOF
+expect_fail "guard alive across a receiver callee whose body writes fs" \
+    "$fixture_dir/transitive_callee.rs" "$fixture_dir/transitive_caller.rs"
+
+# ── Negative: the same shape with the callee carrying a documented contract
+# name (ALLOWLISTED_BLOCKING_CALLEES) is exempt — the reason prints on every
+# run and any OTHER blocking callee still flags.
+cat > "$fixture_dir/exempted_callee.rs" <<'EOF'
+pub struct Engine {
+    path: std::path::PathBuf,
+    step: u32,
+}
+
+impl Engine {
+    pub fn persist_deterministic_state(&mut self, mode: u32) {
+        self.step = mode;
+        let _ = std::fs::write(&self.path, "state");
+    }
+}
+EOF
+cat > "$fixture_dir/exempted_caller.rs" <<'EOF'
+fn dispatch_start(engine: &std::sync::Mutex<Engine>) {
+    let mut eng = engine.lock().unwrap();
+    eng.persist_deterministic_state(7);
+}
+EOF
+expect_pass "an exempted-contract callee passes (the reason prints)" \
+    "$fixture_dir/exempted_callee.rs" "$fixture_dir/exempted_caller.rs"
+
+# ── Negative: a receiver callee that does not reach blocking work stays
+# clean under the transitive pass.
+cat > "$fixture_dir/benign_callee.rs" <<'EOF'
+pub struct Engine {
+    step: u32,
+}
+
+impl Engine {
+    pub fn get_run(&self, id: u32) -> u32 {
+        self.step + id
+    }
+}
+EOF
+cat > "$fixture_dir/benign_caller.rs" <<'EOF'
+fn dispatch_start(engine: &std::sync::Mutex<Engine>) {
+    let eng = engine.lock().unwrap();
+    let _ = eng.get_run(3);
+}
+EOF
+expect_pass "a guard across a benign receiver callee is clean" \
+    "$fixture_dir/benign_callee.rs" "$fixture_dir/benign_caller.rs"
+
 # ── The live trees: the turn-path modules at the current tip must be clean
 # (or exactly on the reviewed allowlist). This is the real gate run.
 expect_pass "the turn-path trees at the current tip" \
     crates/zeroclaw-runtime/src/hooks \
     crates/zeroclaw-runtime/src/agent \
     crates/zeroclaw-memory/src \
-    crates/zeroclaw-gateway/src
+    crates/zeroclaw-gateway/src \
+    crates/zeroclaw-infra/src/fsnapshot.rs \
+    crates/zeroclaw-runtime/src/sop \
+    crates/zeroclaw-channels/src/orchestrator
 
 echo "hotpath_blocking_lock_gate.test.sh: all fixtures behaved as declared"

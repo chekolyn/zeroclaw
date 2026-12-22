@@ -17,6 +17,7 @@ pub mod run_events;
 pub mod rundata;
 pub mod schema;
 pub mod scope;
+pub mod shared_engine;
 pub mod step_contract;
 pub mod store;
 pub mod trigger_registry;

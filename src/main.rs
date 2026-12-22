@@ -10814,6 +10814,16 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                         sop_adapters,
                         Some(authority.execution_capability()),
                     );
+                    // Publish the generation's engine into the process-shared
+                    // slot so the per-turn agent paths (cron fires, subagent
+                    // spawns, channel messages) share it instead of building
+                    // their own engine — sqlite open + whole-corpus walk +
+                    // runs rehydrate — every turn (the swarm-hotpath audit's
+                    // F1). A reload generation replaces the slot; a turn
+                    // holding the previous Arc drives it to its end.
+                    zeroclaw_runtime::sop::shared_engine::publish_shared_engine(
+                        std::sync::Arc::clone(&engine),
+                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     let pending = carried_sop_settlements.take();
                     if !unsettled.is_empty() || pending.is_some() {
@@ -12443,6 +12453,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                         mem,
                         sop_adapters,
                         Some(authority.execution_capability()),
+                    );
+                    // Same publish as the reload loop: this generation's
+                    // engine is the one the per-turn agent paths share.
+                    zeroclaw_runtime::sop::shared_engine::publish_shared_engine(
+                        std::sync::Arc::clone(&engine),
                     );
                     (Some(engine), Some(audit))
                 } else {
