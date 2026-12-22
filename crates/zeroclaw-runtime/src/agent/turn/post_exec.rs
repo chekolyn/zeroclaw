@@ -86,16 +86,22 @@ pub(crate) async fn record_executed_outcomes(
                     .with_attrs(::serde_json::json!({"tool": call.name, "secs": secs})),
                 "Sending progress complete to draft"
             );
-            let _ = tx
-                .send(StreamDelta::ToolComplete {
+            // Audit-#2 4b: this awaited send sits in the post-tool window on
+            // the turn worker — bounded, fail-open (a breach drops the
+            // advisory completion event and warns; the turn never deadens).
+            super::events::bounded_send(
+                tx,
+                StreamDelta::ToolComplete {
                     tool: call.name.clone(),
                     arguments: std::sync::Arc::clone(&stream_call.arguments),
                     tool_provenance: stream_call.tool_provenance,
                     secs,
                     success: outcome.success,
                     error: outcome.error_reason.as_deref().map(scrub_credentials),
-                })
-                .await;
+                },
+                "tool_complete",
+            )
+            .await;
         }
 
         // Capture into the innermost live SOP step scope (no-op otherwise).

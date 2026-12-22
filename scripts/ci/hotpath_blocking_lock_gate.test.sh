@@ -179,14 +179,18 @@ expect_pass "a guard across a benign receiver callee is clean" \
     "$fixture_dir/benign_callee.rs" "$fixture_dir/benign_caller.rs"
 
 # ── The live trees: the turn-path modules at the current tip must be clean
-# (or exactly on the reviewed allowlist). This is the real gate run.
+# (or exactly on the reviewed allowlist). This is the real gate run — the
+# list mirrors DEFAULT_SCAN_ROOTS; keep the two in sync (the audit-#2 5a
+# fix added cron; tools was already missing here).
 expect_pass "the turn-path trees at the current tip" \
     crates/zeroclaw-runtime/src/hooks \
     crates/zeroclaw-runtime/src/agent \
+    crates/zeroclaw-runtime/src/tools \
     crates/zeroclaw-memory/src \
     crates/zeroclaw-gateway/src \
     crates/zeroclaw-infra/src/fsnapshot.rs \
     crates/zeroclaw-runtime/src/sop \
-    crates/zeroclaw-channels/src/orchestrator
+    crates/zeroclaw-channels/src/orchestrator \
+    crates/zeroclaw-runtime/src/cron
 
 echo "hotpath_blocking_lock_gate.test.sh: all fixtures behaved as declared"

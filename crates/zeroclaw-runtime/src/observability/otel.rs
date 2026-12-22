@@ -17,6 +17,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use zeroclaw_config::schema::OtelContentPolicy;
 
+/// The start time of a backdated duration span: `now - measured` (the
+/// in-repo backdating pattern every post-hoc duration span uses), saturating
+/// at `now` when the clock cannot go back that far.
+///
+/// Audit-#2 4a: `tool_call.*` and `llm.*` were 0-duration point spans — tool
+/// runtime and provider time survived only as attributes/arithmetic, so 958s
+/// of a 1066s turn was invisible in Tempo. The `ToolCall` and `LlmResponse`
+/// emissions now backdate their spans with this helper so both export real
+/// durations while keeping their existing names and attributes compatible.
+fn backdated_start(measured: std::time::Duration) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(measured)
+        .unwrap_or(SystemTime::now())
+}
+
 struct ActiveAgentSpan {
     span: global::BoxedSpan,
     context: Context,
@@ -589,9 +604,7 @@ impl Observer for OtelObserver {
                 turn_id,
             } => {
                 let secs = duration.as_secs_f64();
-                let start_time = SystemTime::now()
-                    .checked_sub(*duration)
-                    .unwrap_or(SystemTime::now());
+                let start_time = backdated_start(*duration);
 
                 let mut span_attrs = vec![
                     // Legacy / ZeroClaw-specific attrs
@@ -646,9 +659,7 @@ impl Observer for OtelObserver {
                 turn_id,
             } => {
                 let secs = duration.as_secs_f64();
-                let start_time = SystemTime::now()
-                    .checked_sub(*duration)
-                    .unwrap_or(SystemTime::now());
+                let start_time = backdated_start(*duration);
 
                 let mut span_attrs = vec![
                     KeyValue::new("rag.num_chunks", *num_chunks as i64),
@@ -704,9 +715,7 @@ impl Observer for OtelObserver {
                 // gen_ai.agent.invoke (the same nesting memory.store/recall
                 // get) — the rules leg of the prompt build stops being a dark
                 // gap in the trace.
-                let start_time = SystemTime::now()
-                    .checked_sub(*duration)
-                    .unwrap_or(SystemTime::now());
+                let start_time = backdated_start(*duration);
                 let span_attrs = vec![
                     KeyValue::new("hook", "rules"),
                     KeyValue::new("alias", alias.clone()),
@@ -988,6 +997,10 @@ impl Observer for OtelObserver {
                 let mut span = tracer.build_with_context(
                     opentelemetry::trace::SpanBuilder::from_name("llm.response")
                         .with_kind(SpanKind::Client)
+                        // Audit-#2 4a: backdate with the event's measured
+                        // duration so the span exports a real duration
+                        // (provider call time), not a 0-duration point.
+                        .with_start_time(backdated_start(*duration))
                         .with_attributes(span_attrs),
                     &parent_cx,
                 );
@@ -1135,6 +1148,11 @@ impl Observer for OtelObserver {
                 let mut span = tracer.build_with_context(
                     opentelemetry::trace::SpanBuilder::from_name("tool_call.result")
                         .with_kind(SpanKind::Internal)
+                        // Audit-#2 4a: backdate with the tool call's measured
+                        // duration so the span exports the tool's real
+                        // execution time, not a 0-duration point; the
+                        // `duration_s` attribute stays for compatibility.
+                        .with_start_time(backdated_start(*duration))
                         .with_attributes(span_attrs),
                     &parent_cx,
                 );
@@ -1790,6 +1808,36 @@ mod tests {
     fn otel_observer_name() {
         let obs = test_observer();
         assert_eq!(obs.name(), "otel");
+    }
+
+    #[test]
+    fn backdated_start_is_now_minus_measured() {
+        // A measured duration backdates the span start by that duration:
+        // start ∈ [before - d - slack, after - d + slack].
+        let before = SystemTime::now();
+        let start = backdated_start(std::time::Duration::from_millis(250));
+        let after = SystemTime::now();
+        let slack = std::time::Duration::from_millis(50);
+        let d = std::time::Duration::from_millis(250);
+        let lower = before
+            .checked_sub(d + slack)
+            .expect("clock regression guard");
+        let upper = after.checked_sub(d - slack).expect("clock regression guard");
+        assert!(
+            start >= lower && start <= upper,
+            "backdated start {start:?} outside [{lower:?}, {upper:?}]"
+        );
+
+        // A zero duration backdates to ~now (the pre-fix point-span shape is
+        // still reachable for a zero-duration event): the returned instant
+        // sits inside its own sample window.
+        let zero_before = SystemTime::now();
+        let zero = backdated_start(std::time::Duration::ZERO);
+        let zero_after = SystemTime::now();
+        assert!(
+            zero >= zero_before && zero <= zero_after,
+            "zero-duration backdate {zero:?} outside its own now-window [{zero_before:?}, {zero_after:?}]"
+        );
     }
 
     #[test]

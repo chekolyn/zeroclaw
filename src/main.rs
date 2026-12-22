@@ -16653,9 +16653,21 @@ async fn run_sop_maintenance_tick(
     last_cron_check: &mut chrono::DateTime<chrono::Utc>,
     drivers: &SopDriverSet,
 ) -> Option<SopMaintenanceTickReport> {
-    let maintenance = match engine.lock() {
-        Ok(mut e) => e.run_maintenance_tick(),
-        Err(_) => {
+    // Audit-#2 5a: this tick takes the process-global engine lock across the
+    // whole maintenance sweep (expired-claim reads, claim release, prune,
+    // load_active_runs full scan + per-row JSON parse, heartbeat) — an
+    // unbounded, load-growing hold that emitted nothing at the prod WARN
+    // floor. Wrap the lock window in the same instrument_phase shape every
+    // other SOP phase uses; the `maintenance_hold` row lands just after the
+    // guard drops and carries the acquisition wait + the sweep. The row's
+    // `module` attr is this helper's own home (`zeroclaw_runtime::sop`, the
+    // one shape all phases share) — prod queries key on
+    // `sop_phase="maintenance_hold"`, not the module.
+    let maintenance = match zeroclaw_runtime::sop::instrument_phase("maintenance_hold", || {
+        engine.lock().ok().map(|mut e| e.run_maintenance_tick())
+    }) {
+        Some(maintenance) => maintenance,
+        None => {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
