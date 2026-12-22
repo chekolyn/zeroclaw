@@ -2039,16 +2039,30 @@ async fn run_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
-                Arc::clone(&mem),
-                Default::default(),
-                execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            // The daemon generation's engine when one is published: the
+            // per-invocation build (sqlite open + whole-corpus walk + runs
+            // rehydrate, synchronously per turn) is the swarm-hotpath
+            // audit's F1 finding. The audit logger stays per-run memory —
+            // it is stateless over the plane Arc — while the engine itself
+            // is the generation's shared instance.
+            match crate::sop::shared_engine::shared_engine() {
+                Some(engine) => (
+                    Some(engine),
+                    Some(Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)))),
+                ),
+                None => {
+                    let (engine, audit) = crate::sop::build_sop_engine_with_capability(
+                        config.sop.clone(),
+                        &config.decision_models,
+                        &config.data_dir,
+                        &config.install_root_dir(),
+                        Arc::clone(&mem),
+                        Default::default(),
+                        execution_capability.clone(),
+                    );
+                    (Some(engine), Some(audit))
+                }
+            }
         } else {
             (None, None)
         };
@@ -4215,16 +4229,30 @@ async fn process_message_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
-                Arc::clone(&mem),
-                Default::default(),
-                execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            // The daemon generation's engine when one is published: the
+            // per-invocation build (sqlite open + whole-corpus walk + runs
+            // rehydrate, synchronously per turn) is the swarm-hotpath
+            // audit's F1 finding. The audit logger stays per-run memory —
+            // it is stateless over the plane Arc — while the engine itself
+            // is the generation's shared instance.
+            match crate::sop::shared_engine::shared_engine() {
+                Some(engine) => (
+                    Some(engine),
+                    Some(Arc::new(crate::sop::SopAuditLogger::new(Arc::clone(&mem)))),
+                ),
+                None => {
+                    let (engine, audit) = crate::sop::build_sop_engine_with_capability(
+                        config.sop.clone(),
+                        &config.decision_models,
+                        &config.data_dir,
+                        &config.install_root_dir(),
+                        Arc::clone(&mem),
+                        Default::default(),
+                        execution_capability.clone(),
+                    );
+                    (Some(engine), Some(audit))
+                }
+            }
         } else {
             (None, None)
         };

@@ -17,6 +17,7 @@ pub mod run_events;
 pub mod rundata;
 pub mod schema;
 pub mod scope;
+pub mod shared_engine;
 pub mod step_contract;
 pub mod store;
 pub mod trigger_registry;
@@ -80,6 +81,45 @@ use std::sync::{Arc, Mutex};
 use types::{SopManifest, SopMeta};
 use zeroclaw_config::schema::SopConfig;
 use zeroclaw_memory::traits::Memory;
+
+/// Time one SOP phase: a `zeroclaw_scope` span child (exported by the OTel
+/// bridge when active) plus one duration row, so the log-based after-proof can
+/// read the number without Tempo. Sync sections only — the entered span guard
+/// must never be held across an `.await`.
+pub(crate) fn instrument_phase<R>(phase: &'static str, run: impl FnOnce() -> R) -> R {
+    let span = ::zeroclaw_log::info_span!(
+        target: "zeroclaw_log_internal_scope",
+        "zeroclaw_scope",
+        sop_phase = phase,
+    );
+    let _guard = span.enter();
+    let started = std::time::Instant::now();
+    let result = run();
+    record_phase_duration(module_path!(), phase, started);
+    result
+}
+
+/// Emit the duration row for one instrumented SOP phase. Also used inline at
+/// sites whose control flow a closure would change (early `return`/`?` paths
+/// must keep exiting the enclosing function).
+///
+/// WARN, not INFO: the container log floor is `zeroclaw_log_event=warn`
+/// (the v43 lesson), so an INFO row never reaches the stream the after-proof
+/// reads. `Action::Note` keeps the row out of the observer-bridge
+/// projection, exactly like the rules hook's prod-visible twin.
+pub(crate) fn record_phase_duration(
+    module: &'static str,
+    phase: &'static str,
+    started: std::time::Instant,
+) {
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module, ::zeroclaw_log::Action::Note)
+            .with_attrs(::serde_json::json!({"sop_phase": phase, "duration_us": elapsed_us})),
+        "sop.phase",
+    );
+}
 
 /// Build the tool-spec map an SOP graph projection uses to type step pins.
 /// Keys are tool names; values are the tool's declared `parameters` (input
@@ -175,6 +215,13 @@ pub fn build_sop_engine_with_capability(
     adapters: SopEngineAdapters,
     execution_capability: Option<crate::live_config_authority::AgentExecutionCapability>,
 ) -> (Arc<Mutex<SopEngine>>, Arc<SopAuditLogger>) {
+    let build_started = std::time::Instant::now();
+    let build_span = ::zeroclaw_log::info_span!(
+        target: "zeroclaw_log_internal_scope",
+        "zeroclaw_scope",
+        sop_phase = "engine_build",
+    );
+    let _build_guard = build_span.enter();
     let mut decision_models = decision::models_from_config(decision_models);
     let SopEngineAdapters {
         route: route_adapter,
@@ -187,15 +234,17 @@ pub fn build_sop_engine_with_capability(
     // startup, so fall back to in-memory with a loud log. The run store is anchored
     // at the daemon data dir, so a durable store lands at `<data_dir>/sop/runs.db`
     // unless `[sop] run_state_dir` overrides it.
-    let store = store::build_run_store(&config, data_dir).unwrap_or_else(|e| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"error": e.to_string()})),
-            "SOP: run-store init failed; falling back to in-memory"
-        );
-        Arc::new(store::InMemoryRunStore::new())
+    let store = instrument_phase("engine_build_store_open", || {
+        store::build_run_store(&config, data_dir).unwrap_or_else(|e| {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": e.to_string()})),
+                "SOP: run-store init failed; falling back to in-memory"
+            );
+            Arc::new(store::InMemoryRunStore::new())
+        })
     });
     let (run_tx, _run_rx) = tokio::sync::broadcast::channel(256);
     // EPIC G: the approval broker (membership + quorum) resolves policies/groups
@@ -227,10 +276,11 @@ pub fn build_sop_engine_with_capability(
     if let Some(execution_capability) = execution_capability {
         engine = engine.with_execution_capability(execution_capability);
     }
-    engine.reload(install_root);
-    engine.restore_runs();
+    instrument_phase("engine_build_corpus_load", || engine.reload(install_root));
+    instrument_phase("engine_build_restore", || engine.restore_runs());
     let engine = Arc::new(Mutex::new(engine));
     let audit = Arc::new(SopAuditLogger::new(audit_memory));
+    record_phase_duration(module_path!(), "engine_build", build_started);
     (engine, audit)
 }
 
