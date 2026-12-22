@@ -86,7 +86,13 @@ use zeroclaw_memory::traits::Memory;
 /// bridge when active) plus one duration row, so the log-based after-proof can
 /// read the number without Tempo. Sync sections only — the entered span guard
 /// must never be held across an `.await`.
-pub(crate) fn instrument_phase<R>(phase: &'static str, run: impl FnOnce() -> R) -> R {
+///
+/// `pub` since the audit-#2 5a fix: the daemon's 60s SOP maintenance tick
+/// (`src/main.rs`) holds the engine lock across its whole store sweep and is
+/// the one SOP phase whose site lives outside this crate — it wraps its lock
+/// window with this same helper so the hold emits the same WARN `sop.phase`
+/// row shape every in-crate phase emits.
+pub fn instrument_phase<R>(phase: &'static str, run: impl FnOnce() -> R) -> R {
     let span = ::zeroclaw_log::info_span!(
         target: "zeroclaw_log_internal_scope",
         "zeroclaw_scope",
@@ -2208,6 +2214,56 @@ pub fn validate_sop_strict(sop: &Sop) -> SopValidation {
 
 #[cfg(test)]
 mod tests {
+    /// The audit-#2 5a wiring: the maintenance tick's lock window in the
+    /// daemon (`src/main.rs`) wraps `instrument_phase("maintenance_hold", …)`,
+    /// so the hold must emit the same WARN `sop.phase` row shape every other
+    /// SOP phase emits — `sop_phase` + a non-zero `duration_us` at the prod
+    /// WARN floor. This pins the emission shape at the row boundary.
+    #[tokio::test]
+    async fn maintenance_hold_phase_emits_the_warn_row_shape() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let value = super::instrument_phase("maintenance_hold", || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            42_u32
+        });
+        assert_eq!(value, 42, "instrument_phase must pass the result through");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut row = None;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    let phase = value["attributes"]["sop_phase"].as_str();
+                    if value.get("message").and_then(|v| v.as_str()) == Some("sop.phase")
+                        && phase == Some("maintenance_hold")
+                    {
+                        row = Some(value);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let row = row.expect("the maintenance_hold phase must emit its sop.phase row");
+        assert_eq!(
+            row.get("severity_text").and_then(|v| v.as_str()),
+            Some("WARN"),
+            "the sop.phase row must sit at the prod WARN floor, got: {row}"
+        );
+        let duration_us = row["attributes"]["duration_us"].as_u64();
+        assert!(
+            duration_us.is_some_and(|d| d > 0),
+            "duration_us must be present and non-zero, got: {row}"
+        );
+
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
     /// `sops/runs` returns summaries by design; the detail lookup is what a UI
     /// drills into for a selected run. Covers the live branch, the retained
     /// terminal branch (`advance_step` completes the single step in-process,

@@ -75,6 +75,13 @@ DEFAULT_SCAN_ROOTS = [
     # shared engine; a guard-across-fs here is the same stall class on
     # the MQTT bus path.
     "crates/zeroclaw-channels/src/orchestrator",
+    # The cron scheduler (audit #2 §5): the scheduler's poll loop takes
+    # locks around blocking sqlite reads (due_jobs per poll,
+    # scheduler.rs -> cron/store.rs) on its own worker — the same stall
+    # class one layer the gate did not scan. The gate flags lock-across-
+    # fs/sleep, not blocking-sqlite-on-worker, so this root closes the
+    # scan-coverage gap for the fs/sleep shapes in the cron tree.
+    "crates/zeroclaw-runtime/src/cron",
 ]
 
 # Zero-argument lock-acquisition calls whose guard binding is tracked. A

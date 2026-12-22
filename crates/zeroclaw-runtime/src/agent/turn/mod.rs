@@ -1710,7 +1710,8 @@ async fn run_tool_call_loop_impl<'a>(
     let turn_started_at = std::time::Instant::now();
     // The pre-call partition: named elapsed-ms buckets over the steps between
     // this clock and the first provider send, emitted as the `pre_*_ms` attr
-    // family on the iteration-0 `llm_request` row (see `pre_call`).
+    // family on EVERY `llm_request` row (WARN since the V48 visibility lane,
+    // audit-#2 4b; see `pre_call`).
     let mut pre_call_timings = pre_call::PreCallTimings::default();
     // Loop-setup span: engine entry through the memory mark (the destructure,
     // TurnState, the ingress policy, the principal stamp) — the first

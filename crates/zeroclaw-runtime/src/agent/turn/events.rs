@@ -1,5 +1,5 @@
 //! Stream/draft event types and pacing constants for the turn loop, plus the
-//! loop's `TurnEvent` emission helpersconsolidation).
+//! loop's `TurnEvent` emission helpers (consolidation).
 
 use super::outcome::ToolLoopCancelled;
 use super::redact::scrub_credentials;
@@ -145,11 +145,56 @@ impl StreamDelta {
     }
 }
 
+/// The fail-open budget for one advisory draft-stream send (the progress /
+/// status / tool-complete rows the turn worker awaits ahead of provider
+/// calls). A stalled consumer used to make such a send an unbounded wedge in
+/// the pre-`llm.request` window (audit #2's measured 296.5s shape). A send
+/// that cannot land within the budget is DROPPED — a breach must never
+/// deaden a turn — and the breach emits a WARN row at the prod floor
+/// (the `PROMPT_HOOK_BUDGET` fail-open shape).
+const TURN_SEND_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send one advisory draft-stream event, bounded by [`TURN_SEND_BUDGET`].
+/// Fail-open: on a consumer that is slow (budget breach) the event is
+/// dropped — the pre-existing `let _ =` semantics — and the breach is
+/// WARNed; a consumer that dropped its receiver stays silently ignored,
+/// exactly as the unbounded send behaved.
+pub(crate) async fn bounded_send(tx: &Sender<DraftEvent>, delta: StreamDelta, kind: &'static str) {
+    bounded_send_with_budget(tx, delta, kind, TURN_SEND_BUDGET).await;
+}
+
+/// [`bounded_send`] with an explicit budget — the test seam (mirrors the
+/// prompt-hook budget's override pattern) and the shared body.
+pub(crate) async fn bounded_send_with_budget(
+    tx: &Sender<DraftEvent>,
+    delta: StreamDelta,
+    kind: &'static str,
+    budget: std::time::Duration,
+) {
+    match tokio::time::timeout(budget, tx.send(delta)).await {
+        Ok(Ok(())) => {}
+        // Consumer dropped the receiver: the unbounded send ignored it via
+        // `let _ =`; keep that silence (nothing new to alert on).
+        Ok(Err(_)) => {}
+        Err(_elapsed) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "send_kind": kind,
+                        "budget_ms": u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    })),
+                "turn_send_over_budget",
+            );
+        }
+    }
+}
+
 /// Send a typed lifecycle state through the draft stream without exposing tool
 /// names, arguments, prompts, provider output, or error details.
 pub(crate) async fn send_progress(on_delta: Option<&Sender<DraftEvent>>, event: ProgressEvent) {
     if let Some(tx) = on_delta {
-        let _ = tx.send(StreamDelta::Lifecycle(event)).await;
+        bounded_send(tx, StreamDelta::Lifecycle(event), "progress").await;
     }
 }
 
@@ -371,6 +416,83 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_send_breach_fails_open_and_warns_at_the_floor() {
+        // Serialize against the other broadcast-hook tests (the same
+        // shared-subscriber discipline as the provider_call trace tests).
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        // A full bounded(1) channel: the consumer is stalled. The send must
+        // fail open at the (tiny, test) budget — return, never block — and
+        // emit the WARN row at the prod floor.
+        let (tx, _rx_slot) = tokio::sync::mpsc::channel::<DraftEvent>(1);
+        tx.send(StreamDelta::Lifecycle(ProgressEvent::Planning))
+            .await
+            .expect("seed the one slot");
+
+        let started = std::time::Instant::now();
+        bounded_send_with_budget(
+            &tx,
+            StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel),
+            "progress",
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a breach must fail open, not block the worker: {:?}",
+            started.elapsed()
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut row = None;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value.get("message").and_then(|v| v.as_str())
+                        == Some("turn_send_over_budget")
+                    {
+                        row = Some(value);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let row = row.expect("the breach must WARN at the prod floor");
+        assert_eq!(
+            row.get("severity_text").and_then(|v| v.as_str()),
+            Some("WARN"),
+            "the breach row must sit at the prod WARN floor, got: {row}"
+        );
+        assert_eq!(
+            row["attributes"]["send_kind"].as_str(),
+            Some("progress"),
+            "the breach row names the send kind, got: {row}"
+        );
+
+        zeroclaw_log::clear_broadcast_hook();
+    }
+
+    #[tokio::test]
+    async fn bounded_send_healthy_consumer_receives_without_a_row() {
+        let (tx, mut rx_slot) = tokio::sync::mpsc::channel::<DraftEvent>(4);
+        bounded_send(
+            &tx,
+            StreamDelta::Lifecycle(ProgressEvent::Planning),
+            "progress",
+        )
+        .await;
+        assert!(
+            rx_slot.try_recv().is_ok(),
+            "a healthy consumer receives the event"
+        );
     }
 
     #[tokio::test]

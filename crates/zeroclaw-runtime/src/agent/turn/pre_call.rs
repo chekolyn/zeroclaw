@@ -10,15 +10,16 @@
 
 use std::time::Duration;
 
-/// The `pre_*_ms` attr family emitted on the iteration-0 `llm_request` row,
-/// in bucket order. `pre_other_ms` is last: it is the row's residual, not a
-/// marked bucket. Test-side single home: the trace-emission tests pin the
-/// family's presence by this list, so a bucket rename or reorder fails them
-/// here first. (`emit_into` writes the family; [`MARKED_KEYS`] carries the
-/// production-side bucket order. The `pre_preflight_ms` bucket carries its
-/// own second-level family — [`PREFLIGHT_PARTITION_KEYS`] — which is NOT a
-/// member of this list: its sub-buckets decompose `pre_preflight_ms` and
-/// would double-count it in this family's reconciliation.)
+/// The `pre_*_ms` attr family emitted on every `llm_request` row (WARN since
+/// the V48 visibility lane, audit-#2 4b), in bucket order. `pre_other_ms` is
+/// last: it is the row's residual, not a marked bucket. Test-side single
+/// home: the trace-emission tests pin the family's presence by this list, so
+/// a bucket rename or reorder fails them here first. (`emit_into` writes the
+/// family; [`MARKED_KEYS`] carries the production-side bucket order. The
+/// `pre_preflight_ms` bucket carries its own second-level family —
+/// [`PREFLIGHT_PARTITION_KEYS`] — which is NOT a member of this list: its
+/// sub-buckets decompose `pre_preflight_ms` and would double-count it in
+/// this family's reconciliation.)
 #[cfg(test)]
 pub(crate) const PRE_CALL_PARTITION_KEYS: [&str; 14] = [
     "pre_loop_setup_ms",
@@ -54,8 +55,8 @@ const MARKED_KEYS: [&str; 13] = [
     "pre_fingerprint_ms",
 ];
 
-/// The `preflight_*_ms` sub-family emitted on the iteration-0 `llm_request`
-/// row, in span order. `preflight_other_ms` is last: the sub-family's
+/// The `preflight_*_ms` sub-family emitted on every `llm_request` row
+/// (WARN since the V48 visibility lane, audit-#2 4b), in span order. `preflight_other_ms` is last: the sub-family's
 /// residual, not a marked bucket. The sub-buckets decompose the row's
 /// `pre_preflight_ms` (the pre-announce dispatch-gate span, turn/mod.rs) and
 /// must NOT join [`PRE_CALL_PARTITION_KEYS`] — they are sub-intervals of a
@@ -86,10 +87,15 @@ const PREFLIGHT_MARKED_KEYS: [&str; 6] = [
 /// Accumulated pre-call step timings for one tool-call loop run.
 ///
 /// Marks run on every iteration (each pair is nanoseconds of overhead) and
-/// accumulate across them, but the family is emitted only on the iteration-0
-/// `llm_request` row — the row whose `pre_call_ms` IS the turn's pre-call
-/// latency (the 2026-10-28 prod capture's unpartitioned 3.19s segment). On
-/// that row `pre_other_ms` closes the gap to the total exactly:
+/// accumulate across them; the family is emitted on EVERY `llm_request` row
+/// (WARN since the V48 visibility lane, audit-#2 4b). On the iteration-0 row
+/// `pre_call_ms` IS the turn's pre-call latency (the 2026-10-28 prod
+/// capture's unpartitioned 3.19s segment); on later rows it is cumulative
+/// from engine entry and the `pre_other_ms` residual absorbs the unmarked
+/// time between the rows (tool execution, the SOP drive) — which is exactly
+/// the signal that fix reads: the pre-`llm.request` gap between two adjacent
+/// rows shows up as the rows' `pre_call_ms` jump. On every row
+/// `pre_other_ms` closes the gap to the total exactly:
 /// `sum(named) + pre_other_ms == pre_call_ms` (saturating at the
 /// millisecond-rounding edge, where the named sum can exceed the total by 1).
 #[derive(Debug, Default)]

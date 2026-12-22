@@ -123,7 +123,10 @@ pub(crate) async fn announce_llm_request(
         && let Some(tx) = ctx.on_delta
     {
         let phase = thinking_status_text(iteration);
-        let _ = tx.send(StreamDelta::Status(phase)).await;
+        // Audit-#2 4b: this awaited send sits in the pre-`llm.request`
+        // window — a stalled consumer was the measured 296.5s wedge shape.
+        // Bounded, fail-open (a breach drops the advisory status and warns).
+        super::events::bounded_send(tx, StreamDelta::Status(phase), "status").await;
     }
 
     ctx.observer.record_event(&ObserverEvent::LlmRequest {
@@ -160,11 +163,15 @@ pub(crate) async fn announce_llm_request(
         });
         // The pre-call partition (the `pre_*_ms` family) decomposes this
         // row's pre_call_ms into the named engine steps plus a residual; it
-        // is emitted on the iteration-0 row only — the row whose pre_call_ms
-        // is the turn's pre-call latency.
-        if iteration == 0
-            && let ::serde_json::Value::Object(map) = &mut attrs
-        {
+        // is emitted on EVERY row (audit-#2 4b, the V48 visibility lane): the
+        // rows reach the prod WARN floor on every iteration, so consecutive
+        // rows bracket the pre-`llm.request` window — the gap between a tool
+        // result and the next llm_request (the measured 296.5s wedge class)
+        // reads as the pre_call_ms jump between adjacent rows. On the
+        // iteration-0 row pre_call_ms is the turn's pre-call latency; on
+        // later rows it is cumulative and `pre_other_ms` carries the
+        // unmarked time between the rows.
+        if let ::serde_json::Value::Object(map) = &mut attrs {
             pre_call.emit_into(map, pre_call_ms);
         }
         if let ::serde_json::Value::Object(map) = &mut attrs {
@@ -207,7 +214,7 @@ pub(crate) async fn announce_llm_request(
             }
         }
         ::zeroclaw_log::record!(
-            INFO,
+            WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Send)
                 .with_category(::zeroclaw_log::EventCategory::Provider)
                 .with_attrs(attrs),
@@ -1268,7 +1275,7 @@ mod payload_capture_tests {
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
-    async fn llm_request_carries_the_pre_call_partition_on_iteration_zero_only() {
+    async fn llm_request_carries_the_pre_call_partition_on_every_iteration() {
         // Serialize against writer::tests and the broadcast-hook tests (the
         // same shared-subscriber discipline as the payload-capture test).
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -1340,8 +1347,9 @@ mod payload_capture_tests {
         // exactly — it is pinned by the pre_call unit tests and by the
         // engine-path test `memory_inject_row_lights_up_the_pre_request_segment`.
 
-        // Iteration != 0: the family is absent — the partition describes the
-        // turn's pre-call segment, which only the iteration-0 row measures.
+        // Iteration != 0: the family is present on EVERY row now (audit-#2
+        // 4b) — the accumulated partition of the cumulative pre_call_ms — so
+        // consecutive WARN rows bracket the pre-`llm.request` window.
         while rx.try_recv().is_ok() {}
         let _ = announce_llm_request(
             &ctx,
@@ -1359,8 +1367,13 @@ mod payload_capture_tests {
             .get("attributes")
             .expect("llm_request record carries attributes");
         assert!(
-            later_attrs.get("pre_memory_ms").is_none(),
-            "the pre-call partition is iteration-0 only, got: {later_row}"
+            later_attrs.get("pre_memory_ms").is_some_and(|v| v.is_u64()),
+            "the pre-call partition must be on every llm_request row, got: {later_row}"
+        );
+        assert_eq!(
+            later_row.get("severity_text").and_then(|v| v.as_str()),
+            Some("WARN"),
+            "the llm_request row must sit at the prod WARN floor, got: {later_row}"
         );
 
         zeroclaw_log::clear_broadcast_hook();
