@@ -32,6 +32,46 @@ fn backdated_start(measured: std::time::Duration) -> SystemTime {
         .unwrap_or(SystemTime::now())
 }
 
+/// The span name and attributes of a `TurnPhase` event — the swarm-wedge
+/// lane's per-segment between-rows spans. A pure builder so the emission
+/// shape is testable without an export pipeline: the span is
+/// `turn.<phase>`, backdated by the caller with [`backdated_start`], and the
+/// segment's detail attrs flatten in verbatim.
+#[allow(clippy::too_many_arguments)]
+fn turn_phase_span_fields(
+    phase: &str,
+    duration: std::time::Duration,
+    iteration: usize,
+    detail_attrs: &[(String, String)],
+    channel: &Option<String>,
+    agent_alias: &Option<String>,
+    parent_agent_alias: &Option<String>,
+    turn_id: &Option<String>,
+) -> (String, Vec<KeyValue>) {
+    (
+        format!("turn.{phase}"),
+        vec![
+            KeyValue::new("zeroclaw.turn_phase", phase.to_string()),
+            KeyValue::new("duration_s", duration.as_secs_f64()),
+            KeyValue::new("iteration", iteration as i64),
+            KeyValue::new("zeroclaw.channel", channel.clone().unwrap_or_default()),
+            KeyValue::new("gen_ai.agent.name", agent_alias.clone().unwrap_or_default()),
+            KeyValue::new(
+                "zeroclaw.parent_agent_alias",
+                parent_agent_alias.clone().unwrap_or_default(),
+            ),
+            KeyValue::new("zeroclaw.turn_id", turn_id.clone().unwrap_or_default()),
+        ]
+        .into_iter()
+        .chain(
+            detail_attrs
+                .iter()
+                .map(|(key, value)| KeyValue::new(key.clone(), value.clone())),
+        )
+        .collect(),
+    )
+}
+
 struct ActiveAgentSpan {
     span: global::BoxedSpan,
     context: Context,
@@ -1167,6 +1207,40 @@ impl Observer for OtelObserver {
                 self.tool_duration
                     .record(secs, &[KeyValue::new("tool", tool.clone())]);
             }
+            ObserverEvent::TurnPhase {
+                phase,
+                duration,
+                iteration,
+                detail_attrs,
+                channel,
+                agent_alias,
+                parent_agent_alias,
+                turn_id,
+            } => {
+                // The swarm-wedge lane: one backdated duration span per
+                // measured between-rows segment (the audit-#2 4a pattern), so
+                // the post-tool window — through the SOP live-action drive —
+                // is attributable in Tempo as `turn.<phase>`.
+                let (span_name, span_attrs) = turn_phase_span_fields(
+                    phase,
+                    *duration,
+                    *iteration,
+                    detail_attrs,
+                    channel,
+                    agent_alias,
+                    parent_agent_alias,
+                    turn_id,
+                );
+                let parent_cx = self.parent_cx_for(turn_id.as_deref());
+                let mut span = tracer.build_with_context(
+                    opentelemetry::trace::SpanBuilder::from_name(span_name)
+                        .with_kind(SpanKind::Internal)
+                        .with_start_time(backdated_start(*duration))
+                        .with_attributes(span_attrs),
+                    &parent_cx,
+                );
+                span.end();
+            }
             ObserverEvent::ChannelMessage { channel, direction } => {
                 self.channel_messages.add(
                     1,
@@ -1822,7 +1896,9 @@ mod tests {
         let lower = before
             .checked_sub(d + slack)
             .expect("clock regression guard");
-        let upper = after.checked_sub(d - slack).expect("clock regression guard");
+        let upper = after
+            .checked_sub(d - slack)
+            .expect("clock regression guard");
         assert!(
             start >= lower && start <= upper,
             "backdated start {start:?} outside [{lower:?}, {upper:?}]"
@@ -1840,6 +1916,66 @@ mod tests {
         );
     }
 
+    /// The swarm-wedge lane's per-segment span shape: a `TurnPhase` event
+    /// exports as `turn.<phase>` with its phase, duration, iteration and
+    /// provenance attrs, and the segment's detail attrs flatten in verbatim
+    /// — so the SOP drive's composition rides the same span that carries its
+    /// duration.
+    #[test]
+    fn turn_phase_span_fields_name_the_segment_and_flatten_details() {
+        let (name, attrs) = turn_phase_span_fields(
+            "sop_drive",
+            std::time::Duration::from_millis(622_000),
+            1,
+            &[
+                ("queued_actions".to_string(), "1".to_string()),
+                ("execute_steps".to_string(), "1".to_string()),
+                ("assembly_ms".to_string(), "12".to_string()),
+            ],
+            &Some("cli".to_string()),
+            &Some("swarm".to_string()),
+            &None,
+            &Some("turn-1".to_string()),
+        );
+        assert_eq!(name, "turn.sop_drive", "the span names the segment");
+        assert_eq!(
+            attr_value(&attrs, "zeroclaw.turn_phase").as_deref(),
+            Some("sop_drive"),
+            "the phase attr names the segment, got: {attrs:?}"
+        );
+        assert_eq!(
+            attr_value(&attrs, "duration_s").as_deref(),
+            Some("622"),
+            "the measured duration rides the span, got: {attrs:?}"
+        );
+        assert_eq!(
+            attr_value(&attrs, "iteration").as_deref(),
+            Some("1"),
+            "the iteration rides the span, got: {attrs:?}"
+        );
+        assert_eq!(
+            attr_value(&attrs, "zeroclaw.turn_id").as_deref(),
+            Some("turn-1"),
+            "the turn id rides the span, got: {attrs:?}"
+        );
+        for (key, want) in [
+            ("queued_actions", "1"),
+            ("execute_steps", "1"),
+            ("assembly_ms", "12"),
+        ] {
+            assert_eq!(
+                attr_value(&attrs, key).as_deref(),
+                Some(want),
+                "detail attr {key} must flatten in verbatim, got: {attrs:?}"
+            );
+        }
+        assert_eq!(
+            attr_value(&attrs, "zeroclaw.parent_agent_alias").as_deref(),
+            Some(""),
+            "absent provenance stays an empty attr like the sibling spans, got: {attrs:?}"
+        );
+    }
+
     #[test]
     fn records_all_events_without_panic() {
         let obs = test_observer();
@@ -1849,6 +1985,23 @@ mod tests {
             channel: None,
             agent_alias: None,
             turn_id: None,
+        });
+        // The swarm-wedge lane's per-segment span must run through the real
+        // exporter arm too, not only the pure builder: the detail attrs
+        // flatten and the span ends without panicking.
+        obs.record_event(&ObserverEvent::TurnPhase {
+            phase: "sop_drive".into(),
+            duration: Duration::from_millis(622_000),
+            iteration: 1,
+            detail_attrs: vec![
+                ("queued_actions".to_string(), "1".to_string()),
+                ("execute_steps".to_string(), "1".to_string()),
+                ("assembly_ms".to_string(), "12".to_string()),
+            ],
+            channel: Some("cli".into()),
+            agent_alias: Some("swarm".into()),
+            parent_agent_alias: None,
+            turn_id: Some("turn-smoke-1".into()),
         });
         obs.record_event(&ObserverEvent::RulesHook {
             alias: "smoke-agent".into(),

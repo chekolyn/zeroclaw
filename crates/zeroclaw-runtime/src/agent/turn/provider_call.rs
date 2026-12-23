@@ -169,8 +169,13 @@ pub(crate) async fn announce_llm_request(
         // result and the next llm_request (the measured 296.5s wedge class)
         // reads as the pre_call_ms jump between adjacent rows. On the
         // iteration-0 row pre_call_ms is the turn's pre-call latency; on
-        // later rows it is cumulative and `pre_other_ms` carries the
-        // unmarked time between the rows.
+        // later rows it is cumulative. Since the swarm-wedge lane the
+        // between-rows segments (the provider call, the response handling,
+        // tool preparation, the tool round, post-execution, result
+        // collection, the disposition sends and the SOP drive) are named
+        // buckets on the row itself, so `pre_other_ms` is only the inter-mark
+        // slivers and the gap names its component directly (a SOP-drive
+        // wedge reads as `pre_sop_drive_ms`).
         if let ::serde_json::Value::Object(map) = &mut attrs {
             pre_call.emit_into(map, pre_call_ms);
         }
@@ -224,9 +229,29 @@ pub(crate) async fn announce_llm_request(
 
     let llm_started_at = Instant::now();
 
-    // Fire void hook before LLM call
+    // Fire void hook before LLM call. The swarm-wedge lane: this awaited
+    // chain sits between the row and the provider send, inside the
+    // cumulative `pre_call_ms` — mark it so a slow hook lands in
+    // `pre_llm_input_hook_ms` instead of the residual.
     if let Some(hooks) = ctx.hooks {
+        let llm_input_hook_mark = Instant::now();
         hooks.fire_llm_input(request_messages, active_model).await;
+        let hook_elapsed = llm_input_hook_mark.elapsed();
+        pre_call.llm_input_hook(hook_elapsed);
+        // The bucket lands on the NEXT row (the total was already read), so
+        // the span is the only same-iteration record of a slow hook — and
+        // the only record at all on a turn's last iteration.
+        super::record_turn_phase_duration(
+            ctx.observer,
+            "llm_input_hook",
+            hook_elapsed,
+            iteration,
+            ctx.channel_name,
+            ctx.agent_alias,
+            ctx.parent_agent_alias,
+            ctx.turn_id,
+            Vec::new(),
+        );
     }
 
     llm_started_at
@@ -790,7 +815,7 @@ mod payload_capture_tests {
                 model_context_window_source:
                     zeroclaw_config::schema::ModelContextWindowSource::Configured,
             },
-        max_turn_prompt_tokens: None,
+            max_turn_prompt_tokens: None,
             temperature: None,
             approval: None,
             channel_name: "test",
