@@ -1,8 +1,17 @@
 name: PR Risk Report
 
+# `pull_request`, not `pull_request_target` (this fork, 2026-12-23). From
+# 2026-12-02 GitHub blocks `pull_request_target` by default in public
+# repositories on GitHub Free, Team and Enterprise Cloud, unless an Actions
+# event policy allows the event for this file (pr-path-labeler.yml, beside
+# this file, holds the changelog and the evidence). On `pull_request` the
+# report reads only, with a read-only token, and runs for any pull request
+# of `master` or of the `cheknet-patched-v*` line this fork serves; its
+# classifier and its policy are read from the head of the
+# base branch, never from the pull request.
 on:
-  pull_request_target:
-    branches: [master]
+  pull_request:
+    branches: [master, cheknet-patched-v0.9.0]
     types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, labeled, unlabeled]
   workflow_dispatch:
     inputs:
@@ -24,7 +33,7 @@ jobs:
     name: Report proposed PR risk
     if: >-
       ${{
-        github.event_name != 'pull_request_target' ||
+        github.event_name != 'pull_request' ||
         (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
         startsWith(github.event.label.name, 'risk:') ||
         github.event.label.name == 'domain:security'
@@ -34,7 +43,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPOSITORY: ${{ github.repository }}
-      TRUSTED_REF: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.repository.default_branch }}
+      TRUSTED_REF: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
       PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
     steps:
       - name: Fetch trusted classifier and policy
