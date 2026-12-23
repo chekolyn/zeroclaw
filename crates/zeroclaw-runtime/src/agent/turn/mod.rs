@@ -1696,6 +1696,38 @@ pub fn run_tool_call_loop(
     run_tool_call_loop_impl(p, None, None, None)
 }
 
+/// Emit the swarm-wedge lane's `turn.<phase>` span for one measured
+/// between-rows segment: the audit-#2 4a backdated pattern applied to the
+/// post-tool window (the response handling, tool preparation, the tool
+/// round, post-execution, result collection, the disposition sends and the
+/// SOP live-action drive). Emission-only; the `llm_request` row's
+/// `pre_*_ms` family carries the same duration at the WARN floor.
+#[allow(clippy::too_many_arguments)]
+fn record_turn_phase_duration(
+    observer: &dyn crate::observability::Observer,
+    phase: &'static str,
+    elapsed: std::time::Duration,
+    iteration: usize,
+    channel_name: &str,
+    agent_alias: Option<&str>,
+    parent_agent_alias: Option<&str>,
+    turn_id: &str,
+    detail_attrs: Vec<(String, String)>,
+) {
+    observer.record_event(
+        &zeroclaw_api::observability_traits::ObserverEvent::TurnPhase {
+            phase: phase.to_string(),
+            duration: elapsed,
+            iteration,
+            detail_attrs,
+            channel: Some(channel_name.to_string()),
+            agent_alias: agent_alias.map(|s| s.to_string()),
+            parent_agent_alias: parent_agent_alias.map(|s| s.to_string()),
+            turn_id: Some(turn_id.to_string()),
+        },
+    );
+}
+
 async fn run_tool_call_loop_impl<'a>(
     mut p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -2931,6 +2963,10 @@ async fn run_tool_call_loop_impl<'a>(
             );
         }
 
+        // The swarm-wedge lane: the provider call is a named bucket (and on
+        // Tempo the backdated `llm.response` span), so `pre_other_ms` stays
+        // sliver-scale on later rows.
+        let provider_mark = Instant::now();
         let ProviderCallOutcome {
             chat_result,
             attempts,
@@ -2960,6 +2996,11 @@ async fn run_tool_call_loop_impl<'a>(
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
         )
         .await?;
+        pre_call_timings.provider(provider_mark.elapsed());
+        // The response handling (interpret + parse notices + the narration
+        // relay): the awaited draft-send family between the provider call and
+        // tool preparation — a stalled consumer lands in `pre_response_ms`.
+        let response_mark = Instant::now();
         let accepted_request_messages = if image_recovery_succeeded {
             image_recovery_messages
                 .as_deref()
@@ -3469,6 +3510,22 @@ async fn run_tool_call_loop_impl<'a>(
                 .await;
         }
 
+        let response_elapsed = response_mark.elapsed();
+        pre_call_timings.response(response_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "response",
+            response_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+        // Tool-call preparation: hooks, dedup and approval resolution — an
+        // unanswered approval wait lands in `pre_call_prep_ms`.
+        let call_prep_mark = Instant::now();
         let PreparedToolCalls {
             mut ordered_results,
             mut executable_indices,
@@ -3559,12 +3616,31 @@ async fn run_tool_call_loop_impl<'a>(
             stream_calls = retained_stream_calls;
         }
 
+        let call_prep_elapsed = call_prep_mark.elapsed();
+        pre_call_timings.call_prep(call_prep_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "call_prep",
+            call_prep_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+
         // Hooks and preparation may rewrite tool names or arguments. Decide
         // parallel eligibility from the final executable calls so policy is
         // applied to what the runtime will actually dispatch.
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 
+        // The tool round: the sequential/parallel executor over the batch.
+        // Per-tool time is on the backdated `tool_call.result` spans
+        // (audit-#2 4a); `pre_tool_round_ms` carries the round's
+        // orchestration and its gaps.
+        let tool_round_mark = Instant::now();
         let live_sop_queue = crate::sop::executor::new_live_action_queue();
         let execution =
             crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
@@ -3656,6 +3732,23 @@ async fn run_tool_call_loop_impl<'a>(
             }
         }
 
+        let tool_round_elapsed = tool_round_mark.elapsed();
+        pre_call_timings.tool_round(tool_round_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "tool_round",
+            tool_round_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+        // Post-execution: the repetition observation, the after hooks /
+        // receipts / result events and the mid-batch cancellation handling.
+        let post_exec_mark = Instant::now();
+
         let repetition_disposition = if let Some(guard) =
             repetition_guard.filter(|_| pacing.loop_detection_enabled && !cancelled_mid_batch)
         {
@@ -3746,6 +3839,23 @@ async fn run_tool_call_loop_impl<'a>(
             }
         }
 
+        let post_exec_elapsed = post_exec_mark.elapsed();
+        pre_call_timings.post_exec(post_exec_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "post_exec",
+            post_exec_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+        // Result collection: the loop-detector update, the identical-output
+        // abort check and the tool-round history append (sync history work).
+        let results_mark = Instant::now();
+
         let CollectedResults {
             individual_results,
             tool_results,
@@ -3784,10 +3894,29 @@ async fn run_tool_call_loop_impl<'a>(
             use_native_tools,
         );
 
+        let results_elapsed = results_mark.elapsed();
+        pre_call_timings.results(results_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "results",
+            results_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+
         if cancelled_mid_batch {
             return Err(ToolLoopCancelled.into());
         }
 
+        // The repetition disposition's awaited sends: the posthoc notice and
+        // its stream relay — a stalled consumer lands in `pre_disposition_ms`
+        // (the unbounded draft-send family; the V48 budget covered only the
+        // announce/post-exec sends).
+        let disposition_mark = Instant::now();
         if let Some(key) = repetition_disposition.message_key {
             if cancellation_token
                 .as_ref()
@@ -3815,12 +3944,34 @@ async fn run_tool_call_loop_impl<'a>(
             turn_state.push_dual(ChatMessage::system(reason));
         }
 
+        let disposition_elapsed = disposition_mark.elapsed();
+        pre_call_timings.disposition(disposition_elapsed);
+        record_turn_phase_duration(
+            observer,
+            "disposition",
+            disposition_elapsed,
+            iteration,
+            channel_name,
+            agent_alias,
+            parent_agent_alias,
+            turn_id,
+            Vec::new(),
+        );
+
         let queued_sop_actions = crate::sop::executor::drain_live_actions(&live_sop_queue);
         if !queued_sop_actions.is_empty() {
+            // The SOP live-action drive: the queued `sop_execute` actions are
+            // awaited inline right here — each ExecuteStep runs a full nested
+            // agent loop, so a long SOP step is the post-tool wedge (the
+            // measured 622s shape). `pre_sop_drive_ms` names it on the row;
+            // the WARN `sop.phase`/`live_drive` row and the `turn.sop_drive`
+            // span carry the duration on both floors.
+            let sop_drive_mark = Instant::now();
+            let queued_action_count = queued_sop_actions.len();
             // Box the drive future: it inlines the full per-agent re-assembly
             // (a large async fn), which would otherwise inflate this loop's
             // stack-allocated future for every turn, SOP or not.
-            Box::pin(drive_live_sop_actions(
+            let drive_summary = Box::pin(drive_live_sop_actions(
                 queued_sop_actions,
                 turn_state.history,
                 &mut turn_state.crumb_present,
@@ -3872,6 +4023,45 @@ async fn run_tool_call_loop_impl<'a>(
             ))
             .await?;
             turn_state.mark_all_synced();
+            let sop_drive_elapsed = sop_drive_mark.elapsed();
+            pre_call_timings.sop_drive(sop_drive_elapsed);
+            crate::sop::record_phase_duration(module_path!(), "live_drive", sop_drive_mark);
+            record_turn_phase_duration(
+                observer,
+                "sop_drive",
+                sop_drive_elapsed,
+                iteration,
+                channel_name,
+                agent_alias,
+                parent_agent_alias,
+                turn_id,
+                vec![
+                    (
+                        "queued_actions".to_string(),
+                        queued_action_count.to_string(),
+                    ),
+                    (
+                        "execute_steps".to_string(),
+                        drive_summary.execute_steps.to_string(),
+                    ),
+                    (
+                        "wait_approvals".to_string(),
+                        drive_summary.wait_approvals.to_string(),
+                    ),
+                    (
+                        "deterministic_steps".to_string(),
+                        drive_summary.deterministic_steps.to_string(),
+                    ),
+                    (
+                        "other_actions".to_string(),
+                        drive_summary.other_actions.to_string(),
+                    ),
+                    (
+                        "assembly_ms".to_string(),
+                        drive_summary.assembly_ms.to_string(),
+                    ),
+                ],
+            );
         }
 
         pending_reported_usage = reported_input_tokens.map(|reported| ReportedRequestUsage {
@@ -4436,10 +4626,9 @@ fn build_owned_step_system_prompt(
     // mid-turn activation never serves a stale catalog.
     if let Some(state) = owned.activated_tools.as_ref() {
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        tool_hasher.str(&crate::agent::prompt_memo::hash_string_set(
-            state.hidden_builtin_names(),
-        )
-        .to_string());
+        tool_hasher.str(
+            &crate::agent::prompt_memo::hash_string_set(state.hidden_builtin_names()).to_string(),
+        );
         tool_hasher.str(&state.deferred_builtin_prompt_section());
     }
     tool_hasher.str(&owned.mcp_prompt_section);
@@ -4448,19 +4637,19 @@ fn build_owned_step_system_prompt(
     let skills_hash = {
         let mut hasher = crate::agent::prompt_memo::KeyHasher::new();
         for skill in &owned.skills {
+            hasher.str(&serde_json::to_string(skill).unwrap_or_else(|_| format!("{:?}", skill)));
             hasher.str(
-                &serde_json::to_string(skill).unwrap_or_else(|_| format!("{:?}", skill)),
+                &skill
+                    .location
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
             );
-            hasher.str(&skill.location.as_ref().map_or_else(String::new, |path| {
-                path.to_string_lossy().into_owned()
-            }));
         }
         hasher.finish()
     };
-    let autonomy_hash = crate::agent::prompt_memo::hash_string_list([serde_json::to_string(
-        &owned.risk_profile,
-    )
-    .unwrap_or_else(|_| format!("{:?}", owned.risk_profile))]);
+    let autonomy_hash =
+        crate::agent::prompt_memo::hash_string_list([serde_json::to_string(&owned.risk_profile)
+            .unwrap_or_else(|_| format!("{:?}", owned.risk_profile))]);
     let shell_hash = crate::agent::prompt_memo::hash_string_list(
         owned
             .shell_profile
@@ -4484,11 +4673,16 @@ fn build_owned_step_system_prompt(
             filenames.push(std::path::PathBuf::from(aieos_path));
         }
         let mut hasher = crate::agent::prompt_memo::KeyHasher::new();
-        hasher.str(&crate::agent::prompt_memo::files_fingerprint(
-            &workspace_dir,
-            &filenames.iter().map(std::path::PathBuf::as_path).collect::<Vec<_>>(),
-        )
-        .to_string());
+        hasher.str(
+            &crate::agent::prompt_memo::files_fingerprint(
+                &workspace_dir,
+                &filenames
+                    .iter()
+                    .map(std::path::PathBuf::as_path)
+                    .collect::<Vec<_>>(),
+            )
+            .to_string(),
+        );
         hasher.str(
             &serde_json::to_string(identity_config)
                 .unwrap_or_else(|_| format!("{identity_config:?}")),
@@ -4498,8 +4692,10 @@ fn build_owned_step_system_prompt(
     let knobs_hash = {
         let mut hasher = crate::agent::prompt_memo::KeyHasher::new();
         hasher.bool(owned.agent.resolved.strict_tool_parsing);
-        hasher.str(&serde_json::to_string(&owned.agent.resolved.prompt_injection_mode)
-            .unwrap_or_else(|_| format!("{:?}", owned.agent.resolved.prompt_injection_mode)));
+        hasher.str(
+            &serde_json::to_string(&owned.agent.resolved.prompt_injection_mode)
+                .unwrap_or_else(|_| format!("{:?}", owned.agent.resolved.prompt_injection_mode)),
+        );
         hasher.bool(owned.agent.resolved.compact_context);
         hasher.usize(owned.agent.resolved.max_system_prompt_chars);
         hasher.bool(config.channels.show_tool_calls);
@@ -4561,6 +4757,22 @@ fn build_owned_step_system_prompt(
     )?;
     let cached = crate::agent::prompt_memo::store_system_prompt(memo_key, prompt);
     Ok((*cached).clone())
+}
+
+/// What one drive of queued SOP live actions did — the swarm-wedge lane's
+/// attribution for the post-tool SOP window. Returned to the turn loop,
+/// which flattens it onto the `turn.sop_drive` span's detail attributes so a
+/// long drive names its composition (real nested steps vs an approval wait
+/// vs re-assembly) without a second row family.
+#[derive(Debug, Default)]
+pub(crate) struct SopLiveDriveSummary {
+    pub(crate) execute_steps: usize,
+    pub(crate) wait_approvals: usize,
+    pub(crate) deterministic_steps: usize,
+    pub(crate) other_actions: usize,
+    /// The awaited cross-agent re-assembly inside the drive (MCP connect and
+    /// context build), memoized per step agent per turn.
+    pub(crate) assembly_ms: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4639,7 +4851,8 @@ async fn drive_live_sop_actions(
     // `assemble_owned_execution` connects MCP, so it runs at most once per
     // distinct step agent per turn, never per step.
     exec_cache: &mut std::collections::HashMap<String, OwnedAgentExecution>,
-) -> Result<()> {
+) -> Result<SopLiveDriveSummary> {
+    let mut summary = SopLiveDriveSummary::default();
     let mut pending = std::collections::VecDeque::from(queued_actions);
     while let Some(queued) = pending.pop_front() {
         let mut action = queued.action.clone();
@@ -4649,6 +4862,17 @@ async fn drive_live_sop_actions(
         // consume a later run's allowance.
         let mut deterministic_steps_driven = 0usize;
         loop {
+            // Count the action kind before the consuming match: the
+            // drive's composition (real steps vs waits vs housekeeping) is
+            // what a long drive's span must name.
+            match &action {
+                crate::sop::SopRunAction::ExecuteStep { .. } => summary.execute_steps += 1,
+                crate::sop::SopRunAction::WaitApproval { .. } => summary.wait_approvals += 1,
+                crate::sop::SopRunAction::DeterministicStep { .. } => {
+                    summary.deterministic_steps += 1
+                }
+                _ => summary.other_actions += 1,
+            }
             match action {
                 crate::sop::SopRunAction::ExecuteStep {
                     run_id,
@@ -4750,6 +4974,11 @@ async fn drive_live_sop_actions(
                         _ => alias.to_string(),
                     });
                     let mut assembly_error: Option<anyhow::Error> = None;
+                    // The re-assembly pass (MCP connect + the step agent's
+                    // context build), memoized per step agent per turn — its
+                    // awaited share of the drive goes to the drive span's
+                    // `assembly_ms` attribute.
+                    let assembly_mark = Instant::now();
                     if needs_reassembly {
                         // A foreign-owned step with no agent to run as (it names
                         // none and this loop has no identity) gets the empty alias,
@@ -4843,6 +5072,8 @@ async fn drive_live_sop_actions(
                             )));
                         }
                     }
+                    summary.assembly_ms +=
+                        u64::try_from(assembly_mark.elapsed().as_millis()).unwrap_or(u64::MAX);
 
                     let nested_turn_id = format!("sop:{run_id}:step:{}", step.number);
                     let step_call_sink = crate::sop::executor::new_step_call_sink();
@@ -5386,7 +5617,7 @@ async fn drive_live_sop_actions(
             }
         }
     }
-    Ok(())
+    Ok(summary)
 }
 
 fn refresh_prompt_anchor(history: &mut [ChatMessage], use_native_tools: bool) {
@@ -6870,7 +7101,10 @@ mod trim_budget_tests {
         // breadcrumb) but not the full three-turn history.
         let budget = minimal_estimate + 100;
         let tokens_before = crate::agent::history::estimate_history_tokens(&history);
-        assert!(tokens_before as usize > budget, "fixture must start over budget");
+        assert!(
+            tokens_before as usize > budget,
+            "fixture must start over budget"
+        );
         let mut crumb_present = false;
         let result = surface_oversized_dispatch_if_needed(
             &mut None,
@@ -6894,14 +7128,21 @@ mod trim_budget_tests {
             .filter(|m| m.content != crate::agent::history_trim::breadcrumb().content)
             .map(|m| m.content.as_str())
             .collect();
-        assert_eq!(tail, vec!["new", "ok"], "the newest turn must never be dropped");
+        assert_eq!(
+            tail,
+            vec!["new", "ok"],
+            "the newest turn must never be dropped"
+        );
         // The measured population after the trim fits the cap.
         let after = crate::agent::history::estimate_history_tokens(&history);
         assert!(
             after <= budget,
             "the iterative loop must stop under the cap ({after} > {budget})"
         );
-        assert!(crumb_present, "a trim must leave the model-visible breadcrumb");
+        assert!(
+            crumb_present,
+            "a trim must leave the model-visible breadcrumb"
+        );
     }
 
     #[test]
@@ -9509,7 +9750,7 @@ mod sop_step_reassembly_tests {
         config: Option<&zeroclaw_config::schema::Config>,
         multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
         capability_binding: Option<&crate::composition::BoundCapabilities>,
-    ) {
+    ) -> SopLiveDriveSummary {
         use crate::sop::executor::QueuedSopAction;
 
         let queued = QueuedSopAction {
@@ -9573,7 +9814,55 @@ mod sop_step_reassembly_tests {
             exec_cache,
         )
         .await
-        .expect("drive returns Ok");
+        .expect("drive returns Ok")
+    }
+
+    /// The swarm-wedge lane: the drive returns its action composition so the
+    /// turn loop's `turn.sop_drive` span can name what a long drive did —
+    /// real nested steps vs approval waits vs housekeeping. One queued
+    /// ExecuteStep action reports exactly that composition.
+    #[tokio::test]
+    async fn the_drive_reports_its_action_composition() {
+        let (engine, _run_id, action) = start_single_cross_agent_step("stepper");
+        let parent_tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        let mut history = vec![ChatMessage::system("parent system prompt")];
+        let mut exec_cache = std::collections::HashMap::new();
+        let summary = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            drive_step_with_audit(
+                engine,
+                action,
+                None,
+                &TextProvider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &mut exec_cache,
+                None,
+                &zeroclaw_config::schema::MultimodalConfig::default(),
+                None,
+            ),
+        )
+        .await
+        .expect("the driver settles");
+        assert_eq!(
+            summary.execute_steps, 1,
+            "the one queued ExecuteStep must count, got: {summary:?}"
+        );
+        assert_eq!(
+            summary.wait_approvals, 0,
+            "no approval wait ran, got: {summary:?}"
+        );
+        assert_eq!(
+            summary.deterministic_steps, 0,
+            "no deterministic step ran, got: {summary:?}"
+        );
     }
 
     /// Through the real driver: a cross-agent step of an owned session is
@@ -11626,6 +11915,109 @@ mod tool_lifecycle_abandonment_tests {
         .await
     }
 
+    /// The swarm-wedge lane: the between-rows segments are named buckets on
+    /// every `llm_request` row, so the gap between a tool result and the next
+    /// request reads from the row itself. A scripted loop that runs one tool
+    /// round must show the second row carrying the provider, response,
+    /// preparation, round, post-exec and result buckets — and the family
+    /// still reconciling to the row's cumulative `pre_call_ms`.
+    #[tokio::test]
+    async fn the_post_tool_window_partitions_the_next_row() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![ChatResponse {
+                text: Some("calling".into()),
+                tool_calls: vec![tool_call("c1", "echo_tool", serde_json::json!({"x": 1}))],
+                usage: None,
+                reasoning_content: None,
+            }]),
+        };
+        let tools =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(EchoTool {
+                name: "echo_tool".to_string(),
+            })]);
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+        let mut history = vec![ChatMessage::system("system"), ChatMessage::user("hi")];
+        run_scripted_loop(
+            &provider,
+            &tools,
+            &NoopObserver,
+            None,
+            &pacing,
+            "wedge-turn-id",
+            false,
+            None,
+            &mut history,
+        )
+        .await
+        .expect("loop should succeed");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut rows: Vec<serde_json::Value> = Vec::new();
+        while std::time::Instant::now() < deadline && rows.len() < 2 {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value.get("message").and_then(|v| v.as_str()) == Some("llm_request") {
+                        rows.push(value);
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+        assert!(
+            rows.len() >= 2,
+            "the tool round must drive a second llm_request row, got {} row(s)",
+            rows.len()
+        );
+        let second = &rows[1];
+        assert_eq!(
+            second["attributes"]["iteration"].as_u64(),
+            Some(2),
+            "the second row is iteration 2, got: {second}"
+        );
+        for key in [
+            "pre_provider_ms",
+            "pre_response_ms",
+            "pre_call_prep_ms",
+            "pre_tool_round_ms",
+            "pre_post_exec_ms",
+            "pre_results_ms",
+            "pre_disposition_ms",
+            "pre_sop_drive_ms",
+            "pre_llm_input_hook_ms",
+        ] {
+            assert!(
+                second["attributes"][key].is_u64(),
+                "the second row must carry {key}, got: {second}"
+            );
+        }
+        let named_sum: u64 = crate::agent::turn::pre_call::PRE_CALL_PARTITION_KEYS
+            .iter()
+            .filter(|key| **key != "pre_other_ms")
+            .map(|key| {
+                second["attributes"][*key]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("{key} must be a u64, got: {second}"))
+            })
+            .sum();
+        assert_eq!(
+            named_sum
+                + second["attributes"]["pre_other_ms"]
+                    .as_u64()
+                    .expect("pre_other_ms must be a u64"),
+            second["attributes"]["pre_call_ms"]
+                .as_u64()
+                .expect("pre_call_ms must be a u64"),
+            "the partition family must reconcile to the row's pre_call_ms, got: {second}"
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_scripted_loop_with_budget(
         provider: &dyn ModelProvider,
@@ -12570,10 +12962,12 @@ mod prompt_memo_tests {
 
     #[test]
     fn owned_step_prompt_memoizes_per_identity_key() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         reset_prompt_memo();
-        let workspace = std::env::temp_dir().join(format!("zc_memo_owned_{}", uuid::Uuid::new_v4()));
+        let workspace =
+            std::env::temp_dir().join(format!("zc_memo_owned_{}", uuid::Uuid::new_v4()));
         write_workspace_file(&workspace, "AGENTS.md", "coder identity bytes");
         let config = memo_workspace_config(&workspace);
         let owned = memo_owned(
@@ -12581,11 +12975,9 @@ mod prompt_memo_tests {
             &workspace,
             zeroclaw_config::schema::RiskProfileConfig::default(),
         );
-        let first =
-            build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
+        let first = build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
         let (hits_before, misses_before) = prompt_memo_stats();
-        let second =
-            build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
+        let second = build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
         let (hits_after, misses_after) = prompt_memo_stats();
         assert_eq!(first, second, "same key must serve byte-identical prompts");
         assert_eq!(
@@ -12610,15 +13002,15 @@ mod prompt_memo_tests {
 
     #[test]
     fn owned_step_memo_key_includes_excluded_tools() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // The documented pitfall (the `tool_filter_groups` gate): the effective
         // tool surface keys on the step's excluded-tool set. The memo key MUST
         // include it — same alias, different excluded set ⇒ a DIFFERENT prompt
         // and no cross-hit.
         reset_prompt_memo();
-        let workspace =
-            std::env::temp_dir().join(format!("zc_memo_excl_{}", uuid::Uuid::new_v4()));
+        let workspace = std::env::temp_dir().join(format!("zc_memo_excl_{}", uuid::Uuid::new_v4()));
         let config = memo_workspace_config(&workspace);
         let owned = memo_owned(
             vec![
@@ -12631,13 +13023,9 @@ mod prompt_memo_tests {
         let keep_all = build_owned_step_system_prompt(&owned, &config, "coder", &[])
             .expect("render without exclusions");
         let (_, misses_before) = prompt_memo_stats();
-        let drop_one = build_owned_step_system_prompt(
-            &owned,
-            &config,
-            "coder",
-            &["tool_dropped".to_string()],
-        )
-        .expect("render with an exclusion");
+        let drop_one =
+            build_owned_step_system_prompt(&owned, &config, "coder", &["tool_dropped".to_string()])
+                .expect("render with an exclusion");
         let (_, misses_after) = prompt_memo_stats();
         assert!(
             keep_all.contains("tool_dropped"),
@@ -12661,14 +13049,14 @@ mod prompt_memo_tests {
 
     #[test]
     fn owned_step_memo_invalidates_on_bootstrap_content_change() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // Identity bootstrap files are read from disk per render; the memo key
         // fingerprints their content, so an edited AGENTS.md is served fresh
         // and a changed file is never served stale.
         reset_prompt_memo();
-        let workspace =
-            std::env::temp_dir().join(format!("zc_memo_boot_{}", uuid::Uuid::new_v4()));
+        let workspace = std::env::temp_dir().join(format!("zc_memo_boot_{}", uuid::Uuid::new_v4()));
         write_workspace_file(&workspace, "AGENTS.md", "bootstrap version one");
         let config = memo_workspace_config(&workspace);
         let owned = memo_owned(
@@ -12676,12 +13064,10 @@ mod prompt_memo_tests {
             &workspace,
             zeroclaw_config::schema::RiskProfileConfig::default(),
         );
-        let first =
-            build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
+        let first = build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
         assert!(first.contains("bootstrap version one"));
         write_workspace_file(&workspace, "AGENTS.md", "bootstrap version two");
-        let second =
-            build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
+        let second = build_owned_step_system_prompt(&owned, &config, "coder", &[]).expect("render");
         assert!(
             second.contains("bootstrap version two") && !second.contains("bootstrap version one"),
             "a changed identity bootstrap must be served fresh, never stale"
@@ -12691,14 +13077,14 @@ mod prompt_memo_tests {
 
     #[test]
     fn owned_step_memo_autonomy_change_renders_fresh() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // Autonomy is part of the identity key: same alias, a changed
         // always-ask list ⇒ a different prompt (no cross-contamination between
         // approval policies).
         reset_prompt_memo();
-        let workspace =
-            std::env::temp_dir().join(format!("zc_memo_auto_{}", uuid::Uuid::new_v4()));
+        let workspace = std::env::temp_dir().join(format!("zc_memo_auto_{}", uuid::Uuid::new_v4()));
         let config = memo_workspace_config(&workspace);
         let mut full_with_ask = zeroclaw_config::schema::RiskProfileConfig::default();
         full_with_ask.level = crate::security::AutonomyLevel::Full;
@@ -12728,15 +13114,20 @@ mod prompt_memo_tests {
 
     #[test]
     fn owned_step_memo_never_cross_serves_between_agents() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // The honesty core: a cross-agent child's rendered prompt contains the
         // CHILD's tool names and identity bytes, and never the other agent's.
         reset_prompt_memo();
         let workspace =
             std::env::temp_dir().join(format!("zc_memo_cross_{}", uuid::Uuid::new_v4()));
         write_workspace_file(&workspace, "AGENTS.md", "coder identity bytes");
-        write_workspace_file(&workspace.join("reviewer-ws"), "AGENTS.md", "reviewer identity bytes");
+        write_workspace_file(
+            &workspace.join("reviewer-ws"),
+            "AGENTS.md",
+            "reviewer identity bytes",
+        );
         let config = memo_workspace_config(&workspace);
         let coder = memo_owned(
             vec![Box::new(MemoTool("coder_tool")) as Box<dyn crate::tools::Tool>],
@@ -12752,29 +13143,38 @@ mod prompt_memo_tests {
             build_owned_step_system_prompt(&coder, &config, "coder", &[]).expect("render");
         let reviewer_prompt =
             build_owned_step_system_prompt(&reviewer, &config, "reviewer", &[]).expect("render");
-        assert!(coder_prompt.contains("coder_tool") && coder_prompt.contains("coder identity bytes"));
         assert!(
-            !coder_prompt.contains("reviewer_tool") && !coder_prompt.contains("reviewer identity bytes"),
+            coder_prompt.contains("coder_tool") && coder_prompt.contains("coder identity bytes")
+        );
+        assert!(
+            !coder_prompt.contains("reviewer_tool")
+                && !coder_prompt.contains("reviewer identity bytes"),
             "the coder child must never carry the reviewer's tools or identity"
         );
         assert!(
-            reviewer_prompt.contains("reviewer_tool") && reviewer_prompt.contains("reviewer identity bytes")
+            reviewer_prompt.contains("reviewer_tool")
+                && reviewer_prompt.contains("reviewer identity bytes")
         );
         assert!(
-            !reviewer_prompt.contains("coder_tool") && !reviewer_prompt.contains("coder identity bytes"),
+            !reviewer_prompt.contains("coder_tool")
+                && !reviewer_prompt.contains("coder identity bytes"),
             "the reviewer child must never carry the coder's tools or identity"
         );
         // And the memo serves each identity its own bytes on repeat:
         let coder_again =
             build_owned_step_system_prompt(&coder, &config, "coder", &[]).expect("render");
-        assert_eq!(coder_again, coder_prompt, "repeat serves the same identity's own bytes");
+        assert_eq!(
+            coder_again, coder_prompt,
+            "repeat serves the same identity's own bytes"
+        );
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]
     fn owned_step_memo_render_day_partitions_the_key() {
-        let _memo_guard =
-            crate::agent::prompt_memo::MEMO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _memo_guard = crate::agent::prompt_memo::MEMO_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // The owned-step render still embeds the current date; the key's day
         // stamp keeps a memoized prompt from being served across midnight.
         // Byte-observable proxy: keys differing ONLY in render_day are

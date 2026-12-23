@@ -398,6 +398,34 @@ pub enum ObserverEvent {
         /// authoritative "unsatisfiable" signal. `None` for ordinary trims.
         unsatisfiable_floor: Option<bool>,
     },
+    /// One measured segment of the turn loop's between-rows window — the
+    /// post-tool stretch the swarm-wedge lane named: the response handling,
+    /// tool preparation, the tool round, post-execution, result collection,
+    /// the repetition-disposition sends and the SOP live-action drive.
+    /// Emitted at the segment's end with its measured duration; the
+    /// OTel observer backdates the span (the audit-#2 4a pattern) so the
+    /// window between a tool result and the next `llm.request` is
+    /// attributable in Tempo, as `turn.<phase>`.
+    TurnPhase {
+        /// The segment name (e.g. `post_exec`, `sop_drive`); the exported
+        /// span is `turn.<phase>`.
+        phase: String,
+        /// The measured segment duration (backdated into the span start).
+        duration: Duration,
+        /// The tool-loop iteration the segment ran in (0-based, like the
+        /// `llm_request` row's `iteration` attr minus one).
+        iteration: usize,
+        /// Segment-specific counters and sub-timings (e.g. the SOP drive's
+        /// action counts and its assembly time); flattened into span
+        /// attributes so one generic event serves every segment.
+        detail_attrs: Vec<(String, String)>,
+        channel: Option<String>,
+        agent_alias: Option<String>,
+        /// The delegating agent's alias for a nested execution, matching the
+        /// `LlmRequest` variant's provenance contract.
+        parent_agent_alias: Option<String>,
+        turn_id: Option<String>,
+    },
 }
 
 /// Numeric metrics emitted by the agent runtime.

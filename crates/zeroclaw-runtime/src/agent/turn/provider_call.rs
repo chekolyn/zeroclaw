@@ -224,9 +224,14 @@ pub(crate) async fn announce_llm_request(
 
     let llm_started_at = Instant::now();
 
-    // Fire void hook before LLM call
+    // Fire void hook before LLM call. The swarm-wedge lane: this awaited
+    // chain sits between the row and the provider send, inside the
+    // cumulative `pre_call_ms` — mark it so a slow hook lands in
+    // `pre_llm_input_hook_ms` instead of the residual.
     if let Some(hooks) = ctx.hooks {
+        let llm_input_hook_mark = Instant::now();
         hooks.fire_llm_input(request_messages, active_model).await;
+        pre_call.llm_input_hook(llm_input_hook_mark.elapsed());
     }
 
     llm_started_at
@@ -790,7 +795,7 @@ mod payload_capture_tests {
                 model_context_window_source:
                     zeroclaw_config::schema::ModelContextWindowSource::Configured,
             },
-        max_turn_prompt_tokens: None,
+            max_turn_prompt_tokens: None,
             temperature: None,
             approval: None,
             channel_name: "test",
