@@ -1986,6 +1986,23 @@ mod tests {
             agent_alias: None,
             turn_id: None,
         });
+        // The swarm-wedge lane's per-segment span must run through the real
+        // exporter arm too, not only the pure builder: the detail attrs
+        // flatten and the span ends without panicking.
+        obs.record_event(&ObserverEvent::TurnPhase {
+            phase: "sop_drive".into(),
+            duration: Duration::from_millis(622_000),
+            iteration: 1,
+            detail_attrs: vec![
+                ("queued_actions".to_string(), "1".to_string()),
+                ("execute_steps".to_string(), "1".to_string()),
+                ("assembly_ms".to_string(), "12".to_string()),
+            ],
+            channel: Some("cli".into()),
+            agent_alias: Some("swarm".into()),
+            parent_agent_alias: None,
+            turn_id: Some("turn-smoke-1".into()),
+        });
         obs.record_event(&ObserverEvent::RulesHook {
             alias: "smoke-agent".into(),
             turn_id: Some("turn-smoke-1".into()),

@@ -80,6 +80,14 @@ const MARKED_KEYS: [&str; 22] = [
     "pre_sop_drive_ms",
 ];
 
+/// Compile-time pin: the emit_into `marked_values` array and `MARKED_KEYS`
+/// must stay the same length, so a bucket added to one without the other
+/// fails the build instead of silently truncating the emitted family.
+const _: () = assert!(
+    MARKED_KEYS.len() == 22,
+    "MARKED_KEYS must pair 1:1 with emit_into's marked_values array"
+);
+
 /// The `preflight_*_ms` sub-family emitted on every `llm_request` row
 /// (WARN since the V48 visibility lane, audit-#2 4b), in span order. `preflight_other_ms` is last: the sub-family's
 /// residual, not a marked bucket. The sub-buckets decompose the row's

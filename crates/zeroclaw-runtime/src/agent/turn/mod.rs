@@ -3001,6 +3001,27 @@ async fn run_tool_call_loop_impl<'a>(
         // relay): the awaited draft-send family between the provider call and
         // tool preparation — a stalled consumer lands in `pre_response_ms`.
         let response_mark = Instant::now();
+        // The response recording, reusable at the terminal-return paths: a
+        // turn's LAST response handling reaches no further row, so each early
+        // return inside this window records its own share first — the segment
+        // an operator most often looks at stays attributed.
+        macro_rules! record_response_phase {
+            () => {{
+                let response_elapsed = response_mark.elapsed();
+                pre_call_timings.response(response_elapsed);
+                record_turn_phase_duration(
+                    observer,
+                    "response",
+                    response_elapsed,
+                    iteration,
+                    channel_name,
+                    agent_alias,
+                    parent_agent_alias,
+                    turn_id,
+                    Vec::new(),
+                );
+            }};
+        }
         let accepted_request_messages = if image_recovery_succeeded {
             image_recovery_messages
                 .as_deref()
@@ -3266,6 +3287,7 @@ async fn run_tool_call_loop_impl<'a>(
                     }
                     let msg = ChatMessage::assistant(notice.to_string());
                     turn_state.push_dual(msg);
+                    record_response_phase!();
                     return Ok(accumulated_display_text);
                 }
                 last_guard_suppressed_text = Some(suppressed_text);
@@ -3298,6 +3320,7 @@ async fn run_tool_call_loop_impl<'a>(
             }
             let msg = ChatMessage::assistant(fallback.to_string());
             turn_state.push_dual(msg);
+            record_response_phase!();
             return Ok(accumulated_display_text);
         }
 
@@ -3455,6 +3478,7 @@ async fn run_tool_call_loop_impl<'a>(
                 .await;
             }
             *history_has_trim_breadcrumb = turn_state.crumb_present;
+            record_response_phase!();
             return Ok(accumulated_display_text);
         }
 
@@ -3510,19 +3534,7 @@ async fn run_tool_call_loop_impl<'a>(
                 .await;
         }
 
-        let response_elapsed = response_mark.elapsed();
-        pre_call_timings.response(response_elapsed);
-        record_turn_phase_duration(
-            observer,
-            "response",
-            response_elapsed,
-            iteration,
-            channel_name,
-            agent_alias,
-            parent_agent_alias,
-            turn_id,
-            Vec::new(),
-        );
+        record_response_phase!();
         // Tool-call preparation: hooks, dedup and approval resolution — an
         // unanswered approval wait lands in `pre_call_prep_ms`.
         let call_prep_mark = Instant::now();
@@ -3939,6 +3951,19 @@ async fn run_tool_call_loop_impl<'a>(
             if repetition_disposition.close {
                 turn_state.push_dual(ChatMessage::assistant(reason));
                 *history_has_trim_breadcrumb = turn_state.crumb_present;
+                let disposition_elapsed = disposition_mark.elapsed();
+                pre_call_timings.disposition(disposition_elapsed);
+                record_turn_phase_duration(
+                    observer,
+                    "disposition",
+                    disposition_elapsed,
+                    iteration,
+                    channel_name,
+                    agent_alias,
+                    parent_agent_alias,
+                    turn_id,
+                    Vec::new(),
+                );
                 return Ok(accumulated_display_text);
             }
             turn_state.push_dual(ChatMessage::system(reason));
@@ -9862,6 +9887,15 @@ mod sop_step_reassembly_tests {
         assert_eq!(
             summary.deterministic_steps, 0,
             "no deterministic step ran, got: {summary:?}"
+        );
+        // The per-PROCESSED semantics: the single queued ExecuteStep advances
+        // inside the same drive to its terminal action (this fail-closed
+        // step settles as Failed via the step advance), and both count —
+        // pinning that the counters follow the inner loop, not the queue
+        // length.
+        assert_eq!(
+            summary.other_actions, 1,
+            "the run's terminal Completed action must count, got: {summary:?}"
         );
     }
 
