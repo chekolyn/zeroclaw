@@ -1,8 +1,18 @@
 name: PR Size Labeler
 
+# `pull_request`, not `pull_request_target` (this fork, 2026-12-23). From
+# 2026-12-02 GitHub blocks `pull_request_target` by default in public
+# repositories on GitHub Free, Team and Enterprise Cloud, unless an Actions
+# event policy allows the event for this file (pr-path-labeler.yml, beside
+# this file, holds the changelog and the evidence). On `pull_request` the
+# job runs with the token of the repository for a pull request from a
+# branch of this repository — to `master` or to the `cheknet-patched-v*`
+# line this fork serves — and is skipped for any other. The classifier
+# is read from the head of the base branch, never from the pull request,
+# so a pull request that edits the classifier runs the trusted one.
 on:
-  pull_request_target:
-    branches: [master]
+  pull_request:
+    branches: [master, cheknet-patched-v0.9.0]
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -16,13 +26,14 @@ concurrency:
 jobs:
   size:
     name: Apply PR size label
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Fetch trusted workflow classifier
         env:
           GH_TOKEN: ${{ github.token }}
-          WORKFLOW_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/contents/scripts/github/pr_size_label.py?ref=$WORKFLOW_SHA" \

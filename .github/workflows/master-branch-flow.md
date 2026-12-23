@@ -35,8 +35,8 @@ Maintainers with merge authority: `JordanTheJet`, `Audacity88`, `WareWolf-MoonWa
 | `cross-platform-build-manual.yml` | `workflow_dispatch` | Full platform build matrix (manual smoke check) |
 | `cross-platform-clippy.yml` | `workflow_dispatch`; weekly schedule | Advisory macOS/Windows Clippy coverage, outside the required PR gate |
 | `pr-path-labeler.yml` | `pull_request` lifecycle, from branches of this repository (this fork; upstream: `pull_request_target`) | Automatic path-based PR labeling |
-| `pr-size-labeler.yml` | `pull_request_target` lifecycle | Automatic canonical `size:*` labeling from PR file metadata |
-| `pr-risk-labeler.yml` | `pull_request_target` lifecycle, risk/security label changes, `workflow_dispatch` | Report-only PR risk evidence; no label, status, or ProjectV2 mutation |
+| `pr-size-labeler.yml` | `pull_request` lifecycle on `master` and on `cheknet-patched-v0.9.0` (this fork; upstream: `pull_request_target` on `master`) | Automatic canonical `size:*` labeling from PR file metadata |
+| `pr-risk-labeler.yml` | `pull_request` lifecycle on `master` and on `cheknet-patched-v0.9.0` (this fork; upstream: `pull_request_target` on `master`), risk/security label changes, `workflow_dispatch` | Report-only PR risk evidence; no label, status, or ProjectV2 mutation |
 | `project-dashboard-plan.yml` | `workflow_dispatch` | Manual report-only issue Project Status planning; does not mutate ProjectV2, issues, or labels |
 
 ---

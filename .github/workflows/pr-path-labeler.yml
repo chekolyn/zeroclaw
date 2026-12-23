@@ -1,16 +1,20 @@
 name: PR Path Labeler
 
-# `pull_request`, not `pull_request_target` (this fork, 2026-12-23). GitHub
-# blocks `pull_request_target` by default in public repositories from
-# 2026-12-02 (github.blog/changelog/2026-12-02-github-actions-will-block-
-# pull-request-target-by-default-in-affected-public-repo) unless an Actions
-# event policy allows the event for this file. Every run of this workflow on
-# that event has ended in `startup_failure` since, with no job and no check
-# run: the first was on 2026-12-10 after a last success of 2026-11-27, and the
-# workflow file had not changed. On `pull_request` a pull request from a
-# branch of this repository — every pull request of the `cheknet-patched-v*`
-# line — runs with the token of the repository and gets its labels. A pull
-# request from another repository gets a read-only token there, so the job is
+# `pull_request`, not `pull_request_target` (this fork, 2026-12-23). From
+# 2026-12-02 GitHub blocks `pull_request_target` by default in public
+# repositories on GitHub Free, Team and Enterprise Cloud — the changelog of
+# that day, at
+# github.blog/changelog/2026-12-02-github-actions-will-block-pull-request-target-by-default-in-affected-public-repo —
+# unless an Actions event policy allows the event for this file. Every run of
+# this workflow on that event has ended in `startup_failure` since, with no
+# job and no check run: the first was on 2026-12-10 after a last success of
+# 2026-11-27, and the workflow file had not changed. On `pull_request` a pull
+# request from a branch of this repository — every pull request of the
+# `cheknet-patched-v*` line — runs with the token of the repository and gets
+# its labels; one that changes `.github/labeler.yml` is labelled by its own
+# proposed configuration when it runs here, which is the trust a branch of
+# this repository carries. A pull request from another repository gets a
+# read-only token there and may change whatever it likes, so the job is
 # skipped for it: its labels need an event policy that allows
 # `pull_request_target` for this file, a setting of the repository's owner.
 on:
