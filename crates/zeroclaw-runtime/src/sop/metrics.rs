@@ -33,7 +33,7 @@ struct MetricCounters {
     steps_skipped: u64,
     human_approvals: u64,
     timeout_auto_approvals: u64,
-    /// EPIC G: deterministic `kind = capability` steps executed via the registry.
+    /// Deterministic `kind = capability` steps executed via the registry.
     capability_executed: u64,
     /// Boot-time restore-drive resumes (the `resumed` audit events the leg
     /// marked). The pod-restart recovery counter.
@@ -182,7 +182,7 @@ impl SopMetricsCollector {
         entry.1 += 1;
     }
 
-    /// EPIC G: record a deterministic capability step execution (global + per-SOP).
+    /// Record a deterministic capability step execution (global + per-SOP).
     pub fn record_capability_executed(&self, sop_name: &str) {
         let Ok(mut state) = self.inner.write() else {
             ::zeroclaw_log::record!(

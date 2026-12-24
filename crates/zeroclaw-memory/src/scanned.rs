@@ -630,6 +630,17 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         self.inner.health_check().await
     }
 
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .supersede_for_agent(superseded_ids, replacement, agent_id)
+            .await
+    }
+
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
         self.inner.supersede(superseded_ids, new_id).await
     }
@@ -723,6 +734,23 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             .await?;
         self.inner
             .store_with_options(key, &content, category, session_id, options)
+            .await
+    }
+
+    async fn store_with_options_and_agent(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        options: StoreOptions,
+        agent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let content = self.process_content(key, content, options.namespace.as_deref())?;
+        self.enforce_policy(key, options.namespace.as_deref(), &category)
+            .await?;
+        self.inner
+            .store_with_options_and_agent(key, &content, category, session_id, options, agent_id)
             .await
     }
 
@@ -921,6 +949,58 @@ mod tests {
         assert_eq!(entry.content, "favorite color is teal");
         let hits = mem.recall("teal", 10, None, None, None).await.unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_agent_write_preserves_metadata_and_enforces_policy() {
+        use zeroclaw_api::memory_traits::MemoryKind;
+
+        let tmp = TempDir::new().unwrap();
+        // Upstream's default posture is reject-on-write; the fork's DEFAULT is
+        // block-on-read (the tune-map posture — flagged writes persist and are
+        // withheld at read time, disclosed in PATCHES.md). This test pins the
+        // reject enforcement machinery, so the posture is named explicitly
+        // instead of riding either side's default.
+        let mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                redact_on_write: true,
+                read_only_namespaces: vec!["archive".into()],
+                threat_scan: "on".into(),
+                threat_scan_on_hit: "reject".into(),
+                ..Default::default()
+            },
+        );
+        let agent_id = mem.ensure_agent_uuid("web").await.unwrap();
+        let write = |key, content, namespace: Option<&str>| {
+            mem.store_with_options_and_agent(
+                key,
+                content,
+                MemoryCategory::Daily,
+                None,
+                StoreOptions {
+                    kind: Some(MemoryKind::Episodic),
+                    namespace: namespace.map(str::to_owned),
+                    ..Default::default()
+                },
+                Some(&agent_id),
+            )
+        };
+
+        write("clean", INLINE_API_KEY, None).await.unwrap();
+        let entry = mem.inner.get("clean").await.unwrap().unwrap();
+        assert_eq!(entry.kind, Some(MemoryKind::Episodic));
+        assert_eq!(entry.agent_id.as_deref(), Some(agent_id.as_str()));
+        assert_eq!(entry.content, "[REDACTED:api_key]");
+
+        let scan_error = write("flagged", FLAGGED, None).await.unwrap_err();
+        assert!(scan_error.to_string().contains("content scan"));
+        assert!(
+            write("blocked", "clean text", Some("archive"))
+                .await
+                .is_err()
+        );
+        assert_eq!(mem.inner.count().await.unwrap(), 1);
     }
 
     #[tokio::test]

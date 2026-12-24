@@ -36,10 +36,18 @@ jobs:
     name: zeroclaw-desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    continue-on-error: ${{ contains(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-22.04, windows-latest]
+        # macOS hosted capacity refused this job four times on 2026-12-24
+        # ("not acquired by Runner of type hosted": three refusals on the
+        # arm64 pool, one on the intel pool) before any step ran. The mac
+        # leg is therefore BEST-EFFORT: `continue-on-error` keeps the leg
+        # running when capacity allows (its log still shows what happened)
+        # while a capacity refusal cannot block the merge. The Linux and
+        # Windows legs remain blocking, as does every other check.
+        os: [macos-15-intel, ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -55,9 +63,15 @@ jobs:
             librsvg2-dev \
             libayatana-appindicator3-dev
 
+      # The fork pins rustc 1.100.0 in rust-toolchain.toml (the CONFIG-PIN
+      # row: build parity across mac / colima VM / container), and that pin
+      # wins over this step's `toolchain:` at every cargo invocation — so
+      # this job installs the PINNED toolchain with clippy, or rustup
+      # auto-installs 1.100.0 without clippy and the step below fails with
+      # "'cargo-clippy' is not installed".
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.0
           components: clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

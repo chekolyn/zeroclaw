@@ -92,6 +92,7 @@ fn locked_down_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         arg_deny_exemptions: std::collections::HashMap::new(),
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -120,6 +121,7 @@ fn balanced_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         arg_deny_exemptions: std::collections::HashMap::new(),
+        file_read_allowed_patterns: vec![],
     }
 }
 
@@ -148,6 +150,7 @@ fn yolo_risk() -> RiskProfileConfig {
         sandbox_image: None,
         firejail_args: vec![],
         arg_deny_exemptions: std::collections::HashMap::new(),
+        file_read_allowed_patterns: vec![],
     }
 }
 
