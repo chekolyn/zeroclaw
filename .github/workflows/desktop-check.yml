@@ -36,12 +36,17 @@ jobs:
     name: zeroclaw-desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    continue-on-error: ${{ contains(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS arm64 hosted capacity refused this job three times on
-        # 2026-12-24 ("not acquired by Runner of type hosted") before any
-        # step ran; the intel hosted pool carries the same macOS coverage.
+        # macOS hosted capacity refused this job four times on 2026-12-24
+        # ("not acquired by Runner of type hosted": three refusals on the
+        # arm64 pool, one on the intel pool) before any step ran. The mac
+        # leg is therefore BEST-EFFORT: `continue-on-error` keeps the leg
+        # running when capacity allows (its log still shows what happened)
+        # while a capacity refusal cannot block the merge. The Linux and
+        # Windows legs remain blocking, as does every other check.
         os: [macos-15-intel, ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
