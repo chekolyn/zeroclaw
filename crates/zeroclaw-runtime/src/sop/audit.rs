@@ -3,8 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use super::types::{SopRun, SopStepResult, SopStepStatus, SopTriggerSource};
-use crate::agent::history::truncate_tool_result;
-use crate::agent::turn::redact::scrub_credentials;
+use zeroclaw_infra::redact::scrub_credentials;
+use zeroclaw_infra::truncate::truncate_tool_result;
 use zeroclaw_memory::traits::{Memory, MemoryCategory};
 
 const SOP_CATEGORY: &str = "sop";

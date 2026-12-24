@@ -47,3 +47,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["m
 tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 toml = "1.0"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

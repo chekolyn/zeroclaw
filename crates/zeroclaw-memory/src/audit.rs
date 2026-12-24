@@ -311,7 +311,6 @@ impl<M: Memory> AuditedMemory<M> {
         let conn = Connection::open_with_flags(&self.audit_db_path, flags)?;
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM memory_audit", [], |row| row.get(0))?;
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         Ok(count as usize)
     }
 
@@ -849,6 +848,17 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         Ok(())
     }
 
+    async fn supersede_for_agent(
+        &self,
+        superseded_ids: &[String],
+        replacement: &str,
+        agent_id: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .supersede_for_agent(superseded_ids, replacement, agent_id)
+            .await
+    }
+
     async fn supersede(&self, superseded_ids: &[String], new_id: &str) -> anyhow::Result<()> {
         self.inner.supersede(superseded_ids, new_id).await
     }
@@ -1294,7 +1304,6 @@ mod tests {
         assert_eq!(audited.reindex().await.unwrap(), 0);
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn audited_ops_emit_memory_audit_events_via_bridge() {
         use std::any::Any;
