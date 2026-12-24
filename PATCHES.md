@@ -2,7 +2,8 @@
 
 The patched branches carry local custom patches on top of the pinned upstream
 ZeroClaw tags for the home-lab deployment. v0.8.4 base: `a56c345d`; the current
-branch `cheknet-patched-v0.8.6` pins upstream v0.8.6.
+branch `cheknet-patched-v0.9.0` pins upstream v0.9.1 (the 2026-12-24 sync's
+base move; the lineage line below is the checker's parse surface).
 
 ## The structured manifest
 
@@ -249,7 +250,7 @@ allowlist: 252cfb5b6 — realignment-fixup: the v0.8.7 conflict resolutions comp
 allowlist: 2d4440316 — realignment-fixup: the v0.8.7 regression resolutions (the stuck-run reaper test helper notes the bumped revision — the reaper terminal write was refused as a divergent same-revision write under the stale-run guard; the .dockerignore restores the root-anchored examples exclusion for the dockerignore security test — root-anchored never excluded crates/*/examples, the warming stub remains the build guard)
 allowlist: 9f78baaf5 — realignment-fixup: the v0.8.7 webhook-surface compile fixes (the dynamic generic-webhook routes register on their own sub-router — the merged upload router already consumed the router state, E0308; the webhook response drops the token/cost fields no GatewayChatOutcome lineage ever carried — the 4-field destructure never compiled, channel-webhook was never in any prior check matrix)
 allowlist: 4b777cd35 — realignment-fixup: the v0.9.0 conflict resolutions compiled coherent (the memory excludes + prefix-recall budget ride NativeMemoryBinding per-target; the heredoc guard returns the typed CommandRejection; the skills compact-diet is the Compact arm of upstream's on-demand match; the shell/file workspace repoints live in the inherited-tools flow; the Tool trait keeps the Any supertrait the repoint downcast needs)
-allowlist: 567efe4d — realignment-fixup: the v0.9.1 conflict resolutions compiled coherent (the fork's typed heredoc/posix guards ride upstream's ShellGrammar parameter and the bool twin passes the whole grammar through; the reload handover parks and takes the plain listener upstream's startup-health responder owns and returns; the migrate-fixes content re-homed onto src/migration.rs where upstream moved the module; the delegate memo's fingerprint names the PERSONALITY_FILES set the personality loader renders; the shell schema keeps `approved` out of the model-facing schema per upstream #12257; the webhook dispatch passes the renamed call's prior_history; the BudgetedMemory passthrough completes upstream's supersession and principal-plane operations; upstream's scanned test names its posture explicitly (the fork's default is block-on-read, the tune-map posture); the fork's render-order pin splits upstream's trust-attributed opener tag; the test surfaces: six dialect-to-Grammar call sites, the ten-arg PostgresMemory::new, the elicitation knob, the twenty-two AppState webhook trios)
+allowlist: 567efe4dd — realignment-fixup: the v0.9.1 conflict resolutions compiled coherent (the fork's typed heredoc/posix guards ride upstream's ShellGrammar parameter and the bool twin passes the whole grammar through; the reload handover parks and takes the plain listener upstream's startup-health responder owns and returns; the migrate-fixes content re-homed onto src/migration.rs where upstream moved the module; the delegate memo's fingerprint names the PERSONALITY_FILES set the personality loader renders; the shell schema keeps `approved` out of the model-facing schema per upstream #12257; the webhook dispatch passes the renamed call's prior_history; the BudgetedMemory passthrough completes upstream's supersession and principal-plane operations; upstream's scanned test names its posture explicitly (the fork's default is block-on-read, the tune-map posture); the fork's render-order pin splits upstream's trust-attributed opener tag; the test surfaces: six dialect-to-Grammar call sites, the ten-arg PostgresMemory::new, the elicitation knob, the twenty-two AppState webhook trios)
 
 ## The 2026-12-24 v0.9.1 upstream sync
 
@@ -272,10 +273,10 @@ lineage tip, and `3dfe4a2932`, the tag), followed by one fixup commit,
 with only the branch and base renamed in a scratch copy of this manifest — the
 repository file's own line is set by this sync — the checker answers
 `result: GREEN`: presence 160/160 applied rows anchored in `v0.9.1..HEAD`;
-reverse 275 scoped commits accounted (141 rowed, 14 allowlisted, 120
-mechanism-exempt, 0 unmapped); drift OK; map-consistency OK (175 audit-map
-rows, 17 class c, the bijection 17 = 17); upstreamed 1/1 proven; every probe
-passes.
+reverse 276 scoped commits accounted (141 rowed, 15 allowlisted, 120
+mechanism-exempt, 0 unmapped); drift OK; map-consistency OK (176 audit-map
+rows, 18 class c, the bijection 18 = 18); upstreamed 1/1 proven; every probe
+passes. (Numbers are the checker's on the head that carries this record.)
 
 **Disclosed blind spot of the shape:** the checker's reverse scan enumerates
 non-merge commits only, so the merge commit's own resolutions are visible
@@ -335,6 +336,21 @@ nothing in the workspace enables — the image builds have compiled that
 surface out since the v0.9.0 realignment; prod's webhook turns ride
 upstream's ungated `/webhook` route. The block is kept compiling under its
 feature (the second fixup).
+
+**Disclosed behavior flip, upstream's own (the seat's finding):** the merge
+carried upstream v0.9.1's fail-closed arm for unattributed rows in
+`AgentScopedMemory::entry_allowed`
+(`crates/zeroclaw-memory/src/agent_scoped.rs`): the fork tip returned `true`
+for a row carrying no `agent_id` ("backends intentionally surface legacy,
+unattributed rows from `recall_for_agents`"); HEAD returns `false`, and
+upstream's new test
+(`unattributed_entries_fail_closed_across_recall_get_list_and_count`) pins
+the closed posture. The auto-merge took upstream's arm silently (no
+conflict). Recall for legacy, unattributed rows through the agent-scoped
+wrapper therefore narrows at this sync: rows that reached the results before
+are withheld now, on every path that reads through
+`AgentScopedMemory::entry_allowed`. Upstream owns the change; the fork
+carries it disclosed rather than re-opening the arm.
 
 **For the image build (the debops-cheknet side):** the image's
 `ZEROCLAW_CARGO_FEATURES` names `channel-irc` and `channel-twitch`; v0.9.1
@@ -546,7 +562,7 @@ old-table rows (the class-b rows below `gateway`/`delegate-*`).
 | c30aaa64a0 | a | RECALL-BUDGET-LOCK-WAIT | the memory prefix-recall belt measured the MUTEX WAIT, not the query — the serialized shared-client path: the tokio wall-clock wrapped the mutex wait (a prior attempt hold) and killed a 0.3 ms indexed query; the enforced bound is the backend server-side statement_timeout. |
 | 8947331e66 | a | MQTT-LISTENER-RECONNECT | the MQTT SOP listener survives reconnects — subscribe_all on every ConnAck + at boot (failures logged, self-healing), the dispatch spawned off the poll loop, the v0.8.7 Bytes topic decode non-fatal; the 2026-11-05 activation-execution incident (boot-window-only lane). |
 | 4b777cd35 | c | allowlist | fixup: the v0.9.0 realignment resolutions — compile-coherent merges for the upstreamed surfaces (memory excludes + prefix-recall budget on the binding; the typed heredoc rejection; the compact-diet arm; the workspace repoints; the Tool Any supertrait) |
-| 567efe4d | c | realignment-fixup | fixup: the v0.9.1 realignment resolutions — compile-coherent merges for the upstreamed surfaces (the ShellGrammar guards, the plain-listener handover, the migration re-home, the delegate memo file set, the shell schema's approved removal, the webhook dispatch's prior_history, the BudgetedMemory supersession/principal passthrough, the scanned test's explicit posture, the trust-attributed tag split, the test surfaces) |
+| 567efe4dd | c | realignment-fixup | fixup: the v0.9.1 realignment resolutions — compile-coherent merges for the upstreamed surfaces (the ShellGrammar guards, the plain-listener handover, the migration re-home, the delegate memo file set, the shell schema's approved removal, the webhook dispatch's prior_history, the BudgetedMemory supersession/principal passthrough, the scanned test's explicit posture, the trust-attributed tag split, the test surfaces) |
 | d798cf5c4 | a | CONFIG-PIN | the toolchain-parity + build-cache config trio carried through the v0.9.0 realignment |
 | 61b22e12af | a | RECALL-RANK-WS | the ranked-recall score SQL parse-fatal since 78b4e6e4a0 — format! `\`-continuations stripped the newline + leading whitespace, fusing `* 2.0` + `ELSE` into the fatal `2.0ELSE` token (server-proven 2026-11-18); the literal now keeps real newlines (valid SQL whitespace) and the live-tier ranked-recall execution test is the first automated surface for the class. |
 | 11038030fc | a | RECALL-CANDIDATE-BOUND | the ranked-recall candidate explosion bounded — a MATERIALIZED two-stage candidate stage (cap clamp(max(limit, 500), 500, 2000) + the tool-side limit clamp; scope predicates inside the stage; the full-content FTS filter preserved) caps the measured 6.1–6.2s / up-to-10,805-candidate ranked recalls on the 86K-row prod store at O(bound). |
