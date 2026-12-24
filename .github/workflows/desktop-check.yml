@@ -39,7 +39,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-22.04, windows-latest]
+        # macOS arm64 hosted capacity refused this job three times on
+        # 2026-12-24 ("not acquired by Runner of type hosted") before any
+        # step ran; the intel hosted pool carries the same macOS coverage.
+        os: [macos-15-intel, ubuntu-22.04, windows-latest]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
