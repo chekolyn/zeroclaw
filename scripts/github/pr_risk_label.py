@@ -468,7 +468,11 @@ def validate_files(files: Any, expected_count: int, head_sha: str | None = None)
             )
         if "patch" in item:
             require(item["patch"] is None or isinstance(item["patch"], str), "PR patch is malformed")
-        if head_sha is not None:
+        # Removed files bind to the BASE ref in GitHub's files API (their
+        # contents/raw/blob URLs carry the base sha — the file no longer
+        # exists at the head), so the head binding holds only for files that
+        # exist at the head: added, modified, renamed, copied.
+        if head_sha is not None and item.get("status") != "removed":
             require(file_bound_to_head(item, head_sha), "PR file evidence is not bound to the captured head SHA")
         result.append(item)
     return result
