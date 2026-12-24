@@ -1170,9 +1170,14 @@ mod tests {
         ]);
         let section = build_deferred_tools_section(&set);
         let content = section
-            .split("<available-deferred-tools>\n")
+            .split("<available-deferred-tools")
             .nth(1)
-            .and_then(|rest| rest.split("</available-deferred-tools>").next())
+            // Upstream v0.9.1 carries the trust attribute on the opener tag
+            // (#12950's fencing); the fork's pin is on the LISTING's content,
+            // so split past the opener's own `>` whichever form it takes.
+            .and_then(|rest| rest.split_once('>'))
+            .map(|(_, body)| body)
+            .and_then(|body| body.split("</available-deferred-tools>").next())
             .unwrap_or_else(|| panic!("section must carry the deferred-tools tag: {section}"));
         let multiset = |lines: Vec<String>| {
             let mut map: std::collections::BTreeMap<String, usize> =

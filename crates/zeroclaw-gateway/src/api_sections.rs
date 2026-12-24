@@ -1699,6 +1699,12 @@ mod tests {
             sop_engine: None,
             sop_audit: None,
             sop_driver_handles: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: std::collections::HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: std::collections::HashMap::new(),
         }
     }
 

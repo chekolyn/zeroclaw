@@ -2075,16 +2075,8 @@ impl Memory for PostgresMemory {
         // No explicit set: the store applies the operator's defaults. An
         // explicit EMPTY set still reaches `recall_filtered_scoped` untouched —
         // that is the memory tool's `scope="all"` audit hatch.
-        self.recall_impl(
-            None,
-            None,
-            query,
-            limit,
-            session_id,
-            since,
-            until,
-        )
-        .await
+        self.recall_impl(None, None, query, limit, session_id, since, until)
+            .await
     }
 
     async fn recall_for_agents(
@@ -6874,7 +6866,10 @@ mod tests {
             &schema.name,
             "memories",
             Some(5),
+            None,
             Some(false),
+            None,
+            None,
             None,
         )
         .unwrap();

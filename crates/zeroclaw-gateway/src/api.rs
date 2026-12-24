@@ -3325,6 +3325,12 @@ pub(crate) mod tests {
             sop_driver_handles: None,
             #[cfg(feature = "webauthn")]
             webauthn: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         }
     }
 

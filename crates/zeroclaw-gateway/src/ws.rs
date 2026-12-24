@@ -1139,9 +1139,11 @@ async fn handle_socket(
                                         "message": e.to_string(),
                                         "code": session_queue_ws_error_code(&e)
                                     });
-                                    let _ = sender.send(Message::Text(err.to_string().into())).await;
+                                    let _ =
+                                        sender.send(Message::Text(err.to_string().into())).await;
                                     return;
-                                };
+                                }
+                            };
                             // The wait for the permit is unbounded, so the agent
                             // can be disabled while this prompt is parked. Judge
                             // it again now, with nothing awaited in between.

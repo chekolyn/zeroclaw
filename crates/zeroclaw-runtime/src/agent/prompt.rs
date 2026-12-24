@@ -4,7 +4,7 @@ use crate::security::AutonomyLevel;
 use crate::skills::Skill;
 use crate::tools::Tool;
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Local, Timelike, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use std::fmt::Write;
 use std::path::Path;
 use zeroclaw_config::schema::IdentityConfig;

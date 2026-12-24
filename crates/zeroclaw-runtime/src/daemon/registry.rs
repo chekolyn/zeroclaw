@@ -33,7 +33,7 @@ pub struct GatewayListenerHandover {
     /// successor.
     successor_expected: std::sync::atomic::AtomicBool,
     /// The listener the instance that stopped kept for its successor.
-    parked: std::sync::Mutex<Option<Arc<tokio::net::TcpListener>>>,
+    parked: std::sync::Mutex<Option<tokio::net::TcpListener>>,
 }
 
 impl GatewayListenerHandover {
@@ -47,7 +47,7 @@ impl GatewayListenerHandover {
     /// Called by the gateway instance that stops, with its listener. Returns
     /// whether the listener was kept bound for the successor; when it was
     /// not, the port is let go as the caller lets go of its reference.
-    pub fn park(&self, listener: Arc<tokio::net::TcpListener>) -> bool {
+    pub fn park(&self, listener: tokio::net::TcpListener) -> bool {
         if !self
             .successor_expected
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -61,7 +61,7 @@ impl GatewayListenerHandover {
     /// The listener kept for the instance about to serve on `addr`, when one
     /// was kept and it is bound to that same address. A listener kept for
     /// another address is let go, and nothing is kept after this call.
-    pub fn take_for(&self, addr: std::net::SocketAddr) -> Option<Arc<tokio::net::TcpListener>> {
+    pub fn take_for(&self, addr: std::net::SocketAddr) -> Option<tokio::net::TcpListener> {
         self.successor_expected
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let parked = self.locked().take()?;
@@ -82,7 +82,7 @@ impl GatewayListenerHandover {
         drop(self.locked().take());
     }
 
-    fn locked(&self) -> std::sync::MutexGuard<'_, Option<Arc<tokio::net::TcpListener>>> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, Option<tokio::net::TcpListener>> {
         self.parked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -500,8 +500,8 @@ mod tests {
 
     // ── The listener a reload hands over ──────────────────────────────
 
-    async fn loopback_listener() -> (Arc<tokio::net::TcpListener>, std::net::SocketAddr) {
-        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    async fn loopback_listener() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         (listener, addr)
     }
@@ -513,8 +513,7 @@ mod tests {
         let handover = GatewayListenerHandover::default();
         let (listener, addr) = loopback_listener().await;
 
-        assert!(!handover.park(Arc::clone(&listener)));
-        drop(listener);
+        assert!(!handover.park(listener));
 
         tokio::net::TcpListener::bind(addr)
             .await
@@ -528,8 +527,7 @@ mod tests {
         handover.expect_successor();
         let (listener, addr) = loopback_listener().await;
 
-        assert!(handover.park(Arc::clone(&listener)));
-        drop(listener);
+        assert!(handover.park(listener));
         assert!(
             tokio::net::TcpListener::bind(addr).await.is_err(),
             "the port stays bound for the successor"
@@ -556,8 +554,7 @@ mod tests {
         let handover = GatewayListenerHandover::default();
         handover.expect_successor();
         let (listener, addr) = loopback_listener().await;
-        handover.park(Arc::clone(&listener));
-        drop(listener);
+        handover.park(listener);
 
         assert!(handover.take_for("127.0.0.1:1".parse().unwrap()).is_none());
 
@@ -574,8 +571,7 @@ mod tests {
         let handover = GatewayListenerHandover::default();
         handover.expect_successor();
         let (listener, addr) = loopback_listener().await;
-        handover.park(Arc::clone(&listener));
-        drop(listener);
+        handover.park(listener);
 
         let any_port =
             std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
@@ -596,8 +592,7 @@ mod tests {
         let handover = GatewayListenerHandover::default();
         handover.expect_successor();
         let (listener, addr) = loopback_listener().await;
-        handover.park(Arc::clone(&listener));
-        drop(listener);
+        handover.park(listener);
 
         handover.cancel_successor();
         tokio::net::TcpListener::bind(addr)

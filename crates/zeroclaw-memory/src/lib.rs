@@ -69,8 +69,8 @@ pub mod policy_gate;
 pub mod postgres;
 pub mod principal_plane;
 pub mod qdrant;
-pub mod recall_budget;
 pub mod rag;
+pub mod recall_budget;
 pub mod redact;
 pub mod rerank;
 pub mod response_cache;
@@ -1154,6 +1154,8 @@ pub fn configured_memory_backend(config: &Config, agent_alias: Option<&str>) -> 
             }
         }
     }
+}
+
 /// Shared inner backends, keyed by config fingerprint.
 ///
 /// Constructing a backend is expensive for SQL stores — the postgres

@@ -956,11 +956,18 @@ mod tests {
         use zeroclaw_api::memory_traits::MemoryKind;
 
         let tmp = TempDir::new().unwrap();
+        // Upstream's default posture is reject-on-write; the fork's DEFAULT is
+        // block-on-read (the tune-map posture — flagged writes persist and are
+        // withheld at read time, disclosed in PATCHES.md). This test pins the
+        // reject enforcement machinery, so the posture is named explicitly
+        // instead of riding either side's default.
         let mem = scanned(
             &tmp,
             &MemoryPolicyConfig {
                 redact_on_write: true,
                 read_only_namespaces: vec!["archive".into()],
+                threat_scan: "on".into(),
+                threat_scan_on_hit: "reject".into(),
                 ..Default::default()
             },
         );

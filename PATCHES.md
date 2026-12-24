@@ -249,6 +249,100 @@ allowlist: 252cfb5b6 — realignment-fixup: the v0.8.7 conflict resolutions comp
 allowlist: 2d4440316 — realignment-fixup: the v0.8.7 regression resolutions (the stuck-run reaper test helper notes the bumped revision — the reaper terminal write was refused as a divergent same-revision write under the stale-run guard; the .dockerignore restores the root-anchored examples exclusion for the dockerignore security test — root-anchored never excluded crates/*/examples, the warming stub remains the build guard)
 allowlist: 9f78baaf5 — realignment-fixup: the v0.8.7 webhook-surface compile fixes (the dynamic generic-webhook routes register on their own sub-router — the merged upload router already consumed the router state, E0308; the webhook response drops the token/cost fields no GatewayChatOutcome lineage ever carried — the 4-field destructure never compiled, channel-webhook was never in any prior check matrix)
 allowlist: 4b777cd35 — realignment-fixup: the v0.9.0 conflict resolutions compiled coherent (the memory excludes + prefix-recall budget ride NativeMemoryBinding per-target; the heredoc guard returns the typed CommandRejection; the skills compact-diet is the Compact arm of upstream's on-demand match; the shell/file workspace repoints live in the inherited-tools flow; the Tool trait keeps the Any supertrait the repoint downcast needs)
+allowlist: 5b7c20ae1 — realignment-fixup: the v0.9.1 conflict resolutions compiled coherent (the fork's typed heredoc/posix guards ride upstream's ShellGrammar parameter; the reload handover parks and takes the plain listener upstream's startup-health responder owns and returns; the migrate-fixes content re-homed onto src/migration.rs where upstream moved the module; the delegate memo's fingerprint names the PERSONALITY_FILES set the personality loader renders; the shell schema keeps `approved` out of the model-facing schema per upstream #12257; the webhook dispatch passes the renamed call's prior_history; the boundary closures of the resolved regions)
+allowlist: 508b1fd76 — realignment-fixup: the v0.9.1 test surfaces carry the fork's shapes onto upstream's new tests (six dialect-to-Grammar test call sites, the ten-arg PostgresMemory::new in upstream's new postgres test, the elicitation test's ResolvedRuntimeKnobs with the fork's max_turn_prompt_tokens None, twenty-two AppState test initializers with the fork's three cfg'd webhook fields)
+
+## The 2026-12-24 v0.9.1 upstream sync
+
+Upstream zeroclaw **v0.9.1** (tag `3dfe4a2932fcca1ba14b29137ecfdab5639ba048`,
+published 2026-12-13T19:39:31Z; 536 commits over v0.9.0; 77 contributors) is
+merged into the lineage. The release's breaking changes: the Gemini CLI
+provider and tool are removed, IRC and Twitch move to plugins, and the
+certificate ledger upgrades from version 2 to 4.
+
+**The shape: a merge, not a replay.** The lineage's 314 commits keep their
+shas — every applied row's `current_sha` is unchanged — and the manifest's
+base above moves from `v0.9.0` to `v0.9.1`. A replay of 314 commits onto the
+new tag would have rewritten all 163 row anchors; a merge keeps them, and the
+checker's presence check proves the survival mechanically rather than by
+re-anchoring. The merge commit is `6f17568a7a` (parents `d8c4da6dc0`, the
+lineage tip, and `3dfe4a2932`, the tag), followed by two fixup commits,
+`5b7c20ae1` and `508b1fd76` (both class c, allowlisted above).
+
+**The proof of the rows' survival (the checker on the sync head, 2026-12-24):**
+with only the branch and base renamed in a scratch copy of this manifest — the
+repository file's own line is set by this sync — the checker answers
+`result: GREEN`: presence 160/160 applied rows anchored in `v0.9.1..HEAD`;
+reverse 275 scoped commits accounted (141 rowed, 14 allowlisted, 120
+mechanism-exempt, 0 unmapped); drift OK; map-consistency OK (175 audit-map
+rows, 17 class c, the bijection 17 = 17); upstreamed 1/1 proven; every probe
+passes.
+
+**Disclosed blind spot of the shape:** the checker's reverse scan enumerates
+non-merge commits only, so the merge commit's own resolutions are visible
+through `git show --cc 6f17568a7a` and `git diff v0.9.1..HEAD`, not through
+the row map. The semantic adaptations therefore ride the two fixup commits,
+which the mechanism DOES enumerate (class c above); a reviewer reads both.
+
+**The resolution policy, per conflict (29 content conflicts + 2
+modify/delete):** upstream's new structure, with the lineage's customization
+carried inside it. The unions of additions both sides made at one place:
+`config/schema.rs`, `config/presets.rs`, `config/policy.rs`,
+`memory/lib.rs`, `memory/audit.rs`, `memory/agent_scoped.rs`, `tools/mod.rs`,
+`turn/mod.rs`, `tool_search.rs`, `web/src/types/api.ts`, the Cargo manifests,
+`infra`. The restructures with the fork's patch re-shaped onto them:
+`policy.rs` (the typed heredoc/posix guards ride the `ShellGrammar` parameter;
+the public wrapper keeps its `ShellDialect` face), `loop_.rs` (upstream's
+`prior_history` construction after the fork's prompt-build hook block),
+`ws.rs` (upstream's live-agent wrapper around the turn permit, with the
+fork's queue-feedback arm inside it), `gateway/lib.rs` (the fork's webhook
+attribution span wraps upstream's
+`process_message_with_live_config_and_admission_and_history`), `runtime/Cargo.toml`
+(the fork's observability-otel chains `zeroclaw-log/otel-bridge`,
+`zeroclaw-providers/observability-otel`, `zeroclaw-memory/observability-otel`
+onto upstream's `zeroclaw-observability/observability-otel`).
+Upstream's behavior where the fork had a weaker or equivalent form: the shell
+schema keeps `approved` out of the model-facing schema (#12257); the delegate
+child's identity files load through upstream's `personality` loader (the
+memo's fingerprint names the same set); the malformed-tool-protocol
+exhaustion returns the typed error; the listener's plain release calls
+`release_listener`; upstream's new reload preflight (`preflight_reload`) runs
+BESIDE the fork's refusal (the fork's, by the daemon's own rule, first).
+The fork's behavior kept where upstream had not changed the intent:
+`file_read` returns a directory listing (runs-fixes) over upstream's
+directory refusal (#12424); the labelers stay on `pull_request`
+(PR-PATH-LABELER-EVENT); the workflow index `master-branch-flow.md` stays
+(upstream retired it in #12618; the fork's labeler rows are recorded in it).
+Upstream's move of the migration module into the root crate (#12697, #13205)
+removes `crates/zeroclaw-runtime/src/migration.rs`; the `migrate-fixes` row's
+content (the V3 agent-metadata preservation and the agent-alias map) is
+re-homed onto `src/migration.rs` by the first fixup.
+
+**Cargo.lock:** upstream's lock, then `cargo update -w` — only the lineage's
+two third-party additions were added (rumqttc 0.25.1 + rustls-webpki 0.102.8;
+tracing-opentelemetry 0.33.0 + opentelemetry 0.32.0 + opentelemetry_sdk
+0.32.1); no other entry moved.
+
+**Warnings triaged on the green check** (each read against the fork tip):
+four are pre-existing fork-lineage debt, dead on the tip too (memory_recall's
+unused `prefix_list_budget` field and the two `PREFIX_*` constants,
+loop_'s `api_key_and_uri_for_provider`, the `NativeMemoryKind::Recall`
+variant constructed only by its own match arm, and the duplicated `#[test]`
+attribute in `memory/postgres.rs`); one is upstream's own (the unused
+`zeroclaw-dist` workspace dependency). One observation, pre-existing and
+unchanged by this sync: the fork's dynamic generic-webhook routes and
+`verify_hmac_sha256` ride the gateway's `channel-webhook` feature, which
+nothing in the workspace enables — the image builds have compiled that
+surface out since the v0.9.0 realignment; prod's webhook turns ride
+upstream's ungated `/webhook` route. The block is kept compiling under its
+feature (the second fixup).
+
+**For the image build (the debops-cheknet side):** the image's
+`ZEROCLAW_CARGO_FEATURES` names `channel-irc` and `channel-twitch`; v0.9.1
+moved both channels to plugins, so `cargo build --features` refuses the list
+as it stands and the build's feature list must drop the two before the first
+v0.9.1 image.
+
 ## Realignment notes (v0.8.3 → v0.8.4)
 
 - Strategy A (binding rule `debops-cheknet-rules.md`): new branch
@@ -292,7 +386,7 @@ plus these 42 content commits; no content commit is left unclassified (the
 mechanism's own surfaces — PATCHES.md / scripts/check_patches.py / Makefile —
 ride the checker's reverse-check carve-out, never this map).
 
-lineage: cheknet-patched-v0.9.0 base v0.9.0
+lineage: cheknet-patched-v0.9.0 base v0.9.1
 
 reverse-scope: crates/zeroclaw-api, crates/zeroclaw-channels, crates/zeroclaw-config, crates/zeroclaw-gateway, crates/zeroclaw-infra, crates/zeroclaw-log, crates/zeroclaw-macros, crates/zeroclaw-memory, crates/zeroclaw-providers, crates/zeroclaw-rpc-proto, crates/zeroclaw-runtime, crates/zeroclaw-tools, crates/zeroclaw-tool-call-parser, web/src/contexts, web/src/lib, web/src/types, Cargo.toml, Cargo.lock, PATCHES.md, docs/book/src/architecture, docs/book/src/sop, docs/book/src/developing, src/main.rs, src/memory, tests/component, zeroclaw_runtime, .gitignore, rust-toolchain.toml, scripts/check_patches.py, AGENTS.md, .github/workflows, scripts/ci, crates/zeroclaw-spawn
 
@@ -453,6 +547,8 @@ old-table rows (the class-b rows below `gateway`/`delegate-*`).
 | c30aaa64a0 | a | RECALL-BUDGET-LOCK-WAIT | the memory prefix-recall belt measured the MUTEX WAIT, not the query — the serialized shared-client path: the tokio wall-clock wrapped the mutex wait (a prior attempt hold) and killed a 0.3 ms indexed query; the enforced bound is the backend server-side statement_timeout. |
 | 8947331e66 | a | MQTT-LISTENER-RECONNECT | the MQTT SOP listener survives reconnects — subscribe_all on every ConnAck + at boot (failures logged, self-healing), the dispatch spawned off the poll loop, the v0.8.7 Bytes topic decode non-fatal; the 2026-11-05 activation-execution incident (boot-window-only lane). |
 | 4b777cd35 | c | allowlist | fixup: the v0.9.0 realignment resolutions — compile-coherent merges for the upstreamed surfaces (memory excludes + prefix-recall budget on the binding; the typed heredoc rejection; the compact-diet arm; the workspace repoints; the Tool Any supertrait) |
+| 5b7c20ae1 | c | realignment-fixup | fixup: the v0.9.1 conflict resolutions — compile-coherent merges for the upstreamed surfaces (the ShellGrammar guards, the plain-listener handover, the migration re-home, the delegate memo file set, the shell schema's approved removal, the webhook dispatch's prior_history, the boundary closures) |
+| 508b1fd76 | c | realignment-fixup | fixup: the v0.9.1 test surfaces carry the fork's shapes onto upstream's new tests (the dialect-to-Grammar call sites, the ten-arg postgres ctor, the elicitation knob, the twenty-two AppState webhook trios) |
 | d798cf5c4 | a | CONFIG-PIN | the toolchain-parity + build-cache config trio carried through the v0.9.0 realignment |
 | 61b22e12af | a | RECALL-RANK-WS | the ranked-recall score SQL parse-fatal since 78b4e6e4a0 — format! `\`-continuations stripped the newline + leading whitespace, fusing `* 2.0` + `ELSE` into the fatal `2.0ELSE` token (server-proven 2026-11-18); the literal now keeps real newlines (valid SQL whitespace) and the live-tier ranked-recall execution test is the first automated surface for the class. |
 | 11038030fc | a | RECALL-CANDIDATE-BOUND | the ranked-recall candidate explosion bounded — a MATERIALIZED two-stage candidate stage (cap clamp(max(limit, 500), 500, 2000) + the tool-side limit clamp; scope predicates inside the stage; the full-content FTS filter preserved) caps the measured 6.1–6.2s / up-to-10,805-candidate ranked recalls on the 86K-row prod store at O(bound). |

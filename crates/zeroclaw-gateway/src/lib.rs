@@ -1553,7 +1553,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             );
             listener
         }
-        None => std::sync::Arc::new(tokio::net::TcpListener::bind(addr).await?),
+        None => tokio::net::TcpListener::bind(addr).await?,
     };
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
@@ -5371,6 +5371,7 @@ async fn handle_generic_webhook(
         &message,
         session_id.as_deref(),
         agent_override.as_deref(),
+        Vec::new(),
     )
     .await
     {
@@ -7181,6 +7182,12 @@ mod tests {
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         }
     }
 
@@ -10561,6 +10568,12 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = handle_metrics(State(state)).await.into_response();
@@ -10650,6 +10663,12 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = handle_metrics(State(state)).await.into_response();
@@ -11403,6 +11422,12 @@ path = "{trigger_path}"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         }
     }
 
@@ -13558,6 +13583,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let mut headers = HeaderMap::new();
@@ -14514,6 +14545,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         // An idempotency key on a rejected request must NOT be consumed.
@@ -14639,6 +14676,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = handle_webhook(
@@ -14743,6 +14786,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let headers = HeaderMap::new();
@@ -14954,6 +15003,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = handle_webhook(
@@ -15045,6 +15100,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let mut headers = HeaderMap::new();
@@ -15141,6 +15202,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let mut headers = HeaderMap::new();
@@ -15242,6 +15309,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = Box::pin(handle_nextcloud_talk_webhook(
@@ -15337,6 +15410,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let mut headers = HeaderMap::new();
@@ -15440,6 +15519,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = Box::pin(handle_nextcloud_talk_webhook(
@@ -15592,6 +15677,12 @@ data: [DONE]\n\n";
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let mut headers = HeaderMap::new();
@@ -17046,6 +17137,12 @@ backend = "markdown"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         }
     }
 
@@ -17134,6 +17231,12 @@ backend = "markdown"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         };
 
         let response = Box::pin(handle_linq_webhook_alias(
@@ -17901,6 +18004,12 @@ backend = "markdown"
             #[cfg(feature = "webauthn")]
             webauthn: None,
             webhook_secret_hash: None,
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_secrets: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_aliases: HashMap::new(),
+            #[cfg(feature = "channel-webhook")]
+            generic_webhook_signature_headers: HashMap::new(),
         }
     }
 

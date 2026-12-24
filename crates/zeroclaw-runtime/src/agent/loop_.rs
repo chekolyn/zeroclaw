@@ -1111,18 +1111,10 @@ pub(crate) async fn build_turn_system_prompt(
         thinking_prefix,
         shell_profile,
     )?;
-    Ok(
-        apply_prompt_build_hooks_with_context(
-            hooks,
-            alias,
-            workspace,
-            session_id,
-            turn_id,
-            observer,
-            prompt,
-        )
-        .await,
+    Ok(apply_prompt_build_hooks_with_context(
+        hooks, alias, workspace, session_id, turn_id, observer, prompt,
     )
+    .await)
 }
 
 pub fn make_query_summary(raw: &str) -> Option<String> {

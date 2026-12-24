@@ -682,6 +682,7 @@ runtime_profile = "hinted"
                             zeroclaw_config::schema::ModelContextWindowSource::Configured,
                     },
                     context_limits_resolver: None,
+                    max_turn_prompt_tokens: None,
                     knobs: &crate::agent::loop_::LoopKnobs::default(),
                 },
             ),

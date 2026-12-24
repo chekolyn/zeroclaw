@@ -289,7 +289,6 @@ impl Tool for ShellTool {
                 "command": {
                     "type": "string"
                 }
-                }
             },
             "required": ["command"]
         })

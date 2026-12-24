@@ -1936,9 +1936,11 @@ struct UnreadableHeredoc;
 /// Public wrapper (C2's DRY ruling — the spec's §3.0): the shell-steering
 /// detector reuses THIS quote-aware segmentation (the `QuoteState` walkers,
 /// heredoc handling, escaped-char tracking) rather than hand-rolling a
-/// parser. The behavior is identical to the private fn.
-pub fn split_unquoted_segments_public(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
-    split_unquoted_segments(command, shell)
+/// parser. The behavior is identical to the private fn. The parameter stays
+/// `ShellDialect` — the wrapper's public face since C2 — and converts at the
+/// boundary, because upstream's segmentation now takes a `ShellGrammar`.
+pub fn split_unquoted_segments_public(command: &str, dialect: ShellDialect) -> Vec<String> {
+    split_unquoted_segments(command, dialect)
 }
 
 fn split_unquoted_segments(command: &str, shell: impl Into<ShellGrammar>) -> Vec<String> {
@@ -4987,7 +4989,7 @@ impl SecurityPolicy {
         match dialect {
             ShellDialect::PowerShell => self.classify_simple_powershell_command_allowed(command),
             ShellDialect::Posix | ShellDialect::WindowsCmd => {
-                self.classify_posix_like_command_allowed(command, dialect)
+                self.classify_posix_like_command_allowed(command, dialect.into())
             }
             ShellDialect::None => Ok(()),
         }
@@ -5087,12 +5089,15 @@ impl SecurityPolicy {
     }
 
     fn is_posix_like_command_allowed(&self, command: &str, shell: ShellGrammar) -> bool {
-        let dialect = shell.dialect;
         if self.autonomy == AutonomyLevel::ReadOnly {
             return false;
         }
 
-        self.classify_posix_like_command_allowed(command, dialect)
+        // The grammar passes through whole: it carries the program awareness
+        // (a command bound for bash is read in bash's grammar, where a
+        // `$'...'` heredoc delimiter is provable) that a bare dialect would
+        // drop at this boundary.
+        self.classify_posix_like_command_allowed(command, shell)
             .is_ok()
     }
 
@@ -5106,8 +5111,9 @@ impl SecurityPolicy {
     fn classify_posix_like_command_allowed(
         &self,
         command: &str,
-        dialect: ShellDialect,
+        shell: ShellGrammar,
     ) -> Result<(), CommandRejection> {
+        let dialect = shell.dialect;
         // When the operator has explicitly opted out of all command-level
         // restrictions (wildcard + no high-risk blocking), skip the
         // subshell/expansion guard entirely. This allows backticks,
@@ -10060,7 +10066,7 @@ mod tests {
             ("echo hello", true),
         ] {
             assert_eq!(
-                p.is_posix_like_command_allowed(command, ShellDialect::Posix),
+                p.is_posix_like_command_allowed(command, ShellDialect::Posix.into()),
                 expect_allowed,
                 "posix dialect disagrees on {command:?}"
             );
@@ -10119,7 +10125,7 @@ mod tests {
             ("npm test", true),
         ] {
             assert_eq!(
-                p.is_posix_like_command_allowed(command, ShellDialect::Posix),
+                p.is_posix_like_command_allowed(command, ShellDialect::Posix.into()),
                 expect_allowed,
                 "posix dialect disagrees on {command:?}"
             );
@@ -10134,7 +10140,7 @@ mod tests {
         // POSIX entry point. The bounded PowerShell grammar rejects the
         // mixed quoted/unquoted token class before the argument-deny
         // consult runs, so it stays denied there regardless of exemptions.
-        assert!(p.is_posix_like_command_allowed("python3 -c'import os'", ShellDialect::Posix));
+        assert!(p.is_posix_like_command_allowed("python3 -c'import os'", ShellDialect::Posix.into()));
         assert!(!p.is_simple_powershell_command_allowed("python3 -c'import os'"));
     }
 
@@ -10159,7 +10165,7 @@ mod tests {
             ("python -c 'print(1)'", false), // the git key never touches the python arm
         ] {
             assert_eq!(
-                p.is_posix_like_command_allowed(command, ShellDialect::Posix),
+                p.is_posix_like_command_allowed(command, ShellDialect::Posix.into()),
                 expect_allowed,
                 "posix dialect disagrees on {command:?}"
             );
@@ -10191,7 +10197,7 @@ mod tests {
             ("pip3 list", true), // allowlisted AND no arm entry matches
         ] {
             assert_eq!(
-                p.is_posix_like_command_allowed(command, ShellDialect::Posix),
+                p.is_posix_like_command_allowed(command, ShellDialect::Posix.into()),
                 expect_allowed,
                 "posix dialect disagrees on {command:?}"
             );
@@ -10213,7 +10219,7 @@ mod tests {
             ("pip install evil-package", false), // the pip arm is untouched by the pip3 key
         ] {
             assert_eq!(
-                p.is_posix_like_command_allowed(command, ShellDialect::Posix),
+                p.is_posix_like_command_allowed(command, ShellDialect::Posix.into()),
                 expect_allowed,
                 "posix dialect disagrees on {command:?}"
             );
@@ -15266,4 +15272,5 @@ mod tests {
         // still admitted by the directory-level gate.
         assert!(pattern_policy(Vec::new()).is_file_read_pattern_allowed(Path::new(non_utf8)));
     }
+
 }

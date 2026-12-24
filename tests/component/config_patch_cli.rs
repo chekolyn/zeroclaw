@@ -130,6 +130,12 @@ fn test_state(config: Config) -> AppState {
         sop_engine: None,
         sop_audit: None,
         sop_driver_handles: None,
+        #[cfg(feature = "channel-webhook")]
+        generic_webhook_secrets: HashMap::new(),
+        #[cfg(feature = "channel-webhook")]
+        generic_webhook_aliases: HashMap::new(),
+        #[cfg(feature = "channel-webhook")]
+        generic_webhook_signature_headers: HashMap::new(),
     }
 }
 
