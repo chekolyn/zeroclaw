@@ -55,9 +55,15 @@ jobs:
             librsvg2-dev \
             libayatana-appindicator3-dev
 
+      # The fork pins rustc 1.100.0 in rust-toolchain.toml (the CONFIG-PIN
+      # row: build parity across mac / colima VM / container), and that pin
+      # wins over this step's `toolchain:` at every cargo invocation — so
+      # this job installs the PINNED toolchain with clippy, or rustup
+      # auto-installs 1.100.0 without clippy and the step below fails with
+      # "'cargo-clippy' is not installed".
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.0
           components: clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
